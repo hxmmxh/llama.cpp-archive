@@ -319,6 +319,10 @@ uint32_t llama_hparams::n_embd_head_v_mla() const {
 }
 
 bool llama_hparams::has_kv(uint32_t il) const {
+    if (kv_source_layer >= 0 && il > (uint32_t) kv_source_layer && !is_swa(il)) {
+        return false;
+    }
+
     if (n_layer_kv_from_start >= 0) {
         if (il < (uint32_t) n_layer_kv_from_start) {
             return true;

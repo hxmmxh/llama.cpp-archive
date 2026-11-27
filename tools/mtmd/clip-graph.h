@@ -160,7 +160,8 @@ struct clip_graph {
         ggml_tensor * pos_a, // first half
         ggml_tensor * pos_b, // second half
         const float freq_base,
-        const bool interleave_freq
+        const bool interleave_freq,
+        const float freq_scale = 1.0f
     );
 
     // aka pixel_shuffle / pixel_unshuffle / patch_merger (Kimi-VL)

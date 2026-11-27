@@ -1210,12 +1210,14 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_Q_A: (
+            "model.layers.{bid}.self_attn.q_down_proj", # spark3
             "model.layers.{bid}.self_attn.q_a_proj", # deepseek2
             "model.layers.{bid}.attention.q_a_proj",  # bailingmoe3 (Ling-3.0-tiny)
             "layers.{bid}.attention.wq_a",           # mistral-large
         ),
 
         MODEL_TENSOR.ATTN_Q_B: (
+            "model.layers.{bid}.self_attn.q_up_proj", # spark3
             "model.layers.{bid}.self_attn.q_b_proj", # deepseek2
             "model.layers.{bid}.attention.q_b_proj",  # bailingmoe3 (Ling-3.0-tiny)
             "layers.{bid}.attention.wq_b",           # mistral-large
@@ -1245,6 +1247,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_Q_A_NORM: (
+            "model.layers.{bid}.self_attn.q_down_layernorm", # spark3
             "model.layers.{bid}.self_attn.q_a_layernorm", # deepseek2
             "model.layers.{bid}.attention.q_a_layernorm", # bailingmoe3 (Ling-3.0-tiny)
             "layers.{bid}.attention.q_a_norm",            # mistral-large
@@ -2176,6 +2179,7 @@ class TensorNameMap:
             "vision_tower.merger.ln_q", # dots.ocr
             "vision_encoder.adapter.ln_q", # dots3note
             "model.merger.mlp.0.pre_norm", # minicpmv4_6
+            "visual.merger.norm", # spark3
         ),
 
         MODEL_TENSOR.V_MM_SOFT_EMB_NORM: (

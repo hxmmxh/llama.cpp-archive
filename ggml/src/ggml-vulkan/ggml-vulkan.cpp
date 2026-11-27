@@ -8989,7 +8989,7 @@ static bool ggml_vk_vplane_supported(const vk_device & device, const ggml_tensor
         !ggml_vk_vplane_inputs(op->src[0], op->src[1], op->src[2], op->src[3], bits, max_rows) ||
         !ggml_vk_vplane_masked_v_inputs(op->src[5], op->src[6], op->src[1], op->src[3]) ||
         op->src[4] || op->type != GGML_TYPE_F32 ||
-        op->ne[0] != 256 || op->ne[1] != 8 || op->ne[2] != op->src[0]->ne[1] || op->ne[3] != 1 ||
+        op->ne[0] != 256 || op->ne[1] != op->src[0]->ne[2] || op->ne[2] != op->src[0]->ne[1] || op->ne[3] != 1 ||
         !ggml_is_contiguous(op) ||
         ggml_prec_get_acc(op) != GGML_PREC_F32 || ggml_get_op_params_i32(op, 4) != 0 ||
         !std::isfinite(ggml_get_op_params_f32(op, 0)) ||
@@ -9048,7 +9048,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         logical_v.type = dst->op_params[6] == 4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
         logical_v.ne[0] = 256;
         logical_v.ne[1] = k->ne[1];
-        logical_v.ne[2] = 2;
+        logical_v.ne[2] = k->ne[2];
         logical_v.ne[3] = 1;
         logical_v.nb[0] = ggml_type_size(logical_v.type);
         logical_v.nb[1] = ggml_row_size(logical_v.type, 256);
@@ -9160,12 +9160,12 @@ static void ggml_vk_flash_attn_impl(ggml_backend_vk_context * ctx, vk_context & 
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k_type_eff, v_type_eff, f32acc);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if ((N <= 8 || vplane) && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // Token32 processes four query heads per workgroup, even when more share a KV head.
+    const uint32_t gqa_group = vplane ? std::min(qk_ratio, 4u) : qk_ratio;
+    if ((N <= 8 || vplane) && gqa_group > 1 && gqa_group <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
-        // grouped query attention - make the N dimension equal to gqa_ratio, reduce
-        // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
-        // and change addressing calculations to index Q's dimension 2.
-        gqa_ratio = qk_ratio;
+        // The shader uses the group width for Q and the model ratio for K/V addressing.
+        gqa_ratio = gqa_group;
         N = gqa_ratio;
         workgroups_y /= gqa_ratio;
     }
@@ -13722,7 +13722,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
             {ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, node),
              ggml_vk_tensor_subbuffer(ctx, recent ? recent : src0)},
-            pc, {128, (uint32_t) src1->ne[1], 2});
+            pc, {128, (uint32_t) src1->ne[1], (uint32_t) node->ne[2]});
         break;
     }
     case GGML_OP_VPLANE_GATHER_V8: {
@@ -13741,7 +13741,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
             {ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, scratch),
              ggml_vk_tensor_subbuffer(ctx, incoming ? incoming : src0), ggml_vk_tensor_subbuffer(ctx, node)},
-            pc, {128, (uint32_t) (node->ne[1] / 32), 2});
+            pc, {128, (uint32_t) (node->ne[1] / 32), (uint32_t) src0->ne[2]});
         break;
     }
     case GGML_OP_SILU_BACK:
@@ -17155,16 +17155,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             const auto * values = pack ? op->src[0] : op;
             if (!packed || packed->type != GGML_TYPE_I8 ||
                 (packed->ne[0] != GGML_VK_VPLANE_TILE_BYTES && packed->ne[0] != GGML_VK_VPLANE_V4_TILE_BYTES) ||
-                packed->ne[2] != 2 || packed->ne[3] != 1 || packed->ne[1] > GGML_VK_VPLANE_MAX_KV / 32 ||
+                (packed->ne[2] != 1 && packed->ne[2] != 2) || packed->ne[3] != 1 || packed->ne[1] > GGML_VK_VPLANE_MAX_KV / 32 ||
                 packed->nb[0] != 1 || packed->nb[1] != size_t(packed->ne[0]) || packed->nb[2] < packed->nb[1] * size_t(packed->ne[1]) ||
-                packed->nb[2] % packed->nb[1] != 0 || packed->nb[3] != 2 * packed->nb[2] ||
+                packed->nb[2] % packed->nb[1] != 0 || packed->nb[3] != size_t(packed->ne[2]) * packed->nb[2] ||
                 !meta || meta->type != GGML_TYPE_I32 || meta->ne[2] != 1 || meta->ne[3] != 1 || !ggml_is_contiguous(meta) ||
-                !values || values->type != GGML_TYPE_F16 || values->ne[0] != 512 || values->ne[1] % 32 != 0 ||
+                !values || values->type != GGML_TYPE_F16 || values->ne[0] != 256 * packed->ne[2] || values->ne[1] % 32 != 0 ||
                 values->ne[2] != 1 || values->ne[3] != 1 || !ggml_is_contiguous(values)) {
                 return false;
             }
             const auto * aux = op->src[pack ? 3 : 2];
-            if (aux && (aux->type != GGML_TYPE_F16 || aux->ne[0] != 512 || aux->ne[1] % 32 != 0 ||
+            if (aux && (aux->type != GGML_TYPE_F16 || aux->ne[0] != values->ne[0] || aux->ne[1] % 32 != 0 ||
                 aux->ne[2] != 1 || aux->ne[3] != 1 || !ggml_is_contiguous(aux))) {
                 return false;
             }
@@ -17176,9 +17176,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             if (incoming) {
                 return aux && meta->ne[0] == GGML_VK_VPLANE_TILE_RECORD && meta->ne[1] <= packed->ne[1] &&
                     values->ne[1] == 32 * meta->ne[1] && incoming->type == GGML_TYPE_F32 &&
-                    incoming->ne[0] == 256 && incoming->ne[1] == 2 && incoming->ne[3] == 1 &&
+                    incoming->ne[0] == 256 && incoming->ne[1] == packed->ne[2] && incoming->ne[3] == 1 &&
                     incoming->nb[0] == sizeof(float) && incoming->nb[1] == 256 * sizeof(float) &&
-                    incoming->nb[2] >= 512 * sizeof(float) && incoming->nb[2] % sizeof(float) == 0;
+                    incoming->nb[2] >= values->ne[0] * sizeof(float) && incoming->nb[2] % sizeof(float) == 0;
             }
             return aux && meta->ne[1] == 1 && meta->ne[0] == packed->ne[1] && values->ne[1] == 32 * packed->ne[1];
         }

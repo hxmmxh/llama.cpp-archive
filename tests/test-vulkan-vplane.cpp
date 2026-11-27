@@ -61,17 +61,18 @@ static std::vector<float> upload(ggml_tensor * t, const std::vector<float> & ori
 }
 static std::vector<float> reference(const std::vector<float>& q,const std::vector<float>& k,const std::vector<float>& v,int kv,int m,
                                     const std::vector<float> * masked_v = nullptr, int tail = 0,
-                                    const std::vector<float> * exact_k = nullptr, const std::vector<float> * exact_v = nullptr) {
-    std::vector<float> out(size_t(256)*8*m); std::vector<double> logits(kv), sums(256);
+                                    const std::vector<float> * exact_k = nullptr, const std::vector<float> * exact_v = nullptr,
+                                    int n_head = 8, int n_head_kv = 2) {
+    std::vector<float> out(size_t(256)*n_head*m); std::vector<double> logits(kv), sums(256);
     const int history=kv>1024?kv-256:kv-m;
     const int window=kv==768?(m==3?513:512):0;
-    for (int row=0;row<m;++row) for (int h=0;h<8;++h) {
-        const int end=std::min(kv,history+row+1), first=window?std::max(0,end-window):0, kh=h/4;
+    for (int row=0;row<m;++row) for (int h=0;h<n_head;++h) {
+        const int end=std::min(kv,history+row+1), first=window?std::max(0,end-window):0, kh=h/(n_head/n_head_kv);
         double maximum=-INFINITY;
         for (int col=first;col<end;++col) {
             double dot=0;
             const auto & keys = tail && col >= end - tail ? *exact_k : k;
-            for (int d=0;d<256;++d) dot+=double(q[d+256*(h+8*row)])*keys[d+256*(kh+2*col)];
+            for (int d=0;d<256;++d) dot+=double(q[d+256*(h+n_head*row)])*keys[d+256*(kh+n_head_kv*col)];
             logits[col]=dot/16.;maximum=std::max(maximum,logits[col]);
         }
         double denominator=0; std::fill(sums.begin(),sums.end(),0.);
@@ -79,9 +80,9 @@ static std::vector<float> reference(const std::vector<float>& q,const std::vecto
             const double weight=std::exp(logits[col]-maximum);denominator+=weight;
             const auto & values = tail && col >= end - tail ? *exact_v :
                 masked_v && (col / 32 * 32 < first || (col / 32 + 1) * 32 > end) ? *masked_v : v;
-            for (int d=0;d<256;++d) sums[d]+=weight*values[d+256*(kh+2*col)];
+            for (int d=0;d<256;++d) sums[d]+=weight*values[d+256*(kh+n_head_kv*col)];
         }
-        for (int d=0;d<256;++d) out[d+256*(h+8*row)]=float(sums[d]/denominator);
+        for (int d=0;d<256;++d) out[d+256*(h+n_head*row)]=float(sums[d]/denominator);
     }
     return out;
 }
@@ -100,27 +101,29 @@ struct variant {
     std::vector<float> k,v,masked_v,exact_k,exact_v;
     ggml_type kt,vt;size_t bytes=0;
 };
-static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,const std::vector<float>&q,const std::vector<float>&k,const std::vector<float>&v,int groups,ggml_type kt,int bits, bool causal = false, int tail = 0, bool tiled = false, bool prefill = false, bool mask_tiles = false) {
+static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,const std::vector<float>&q,const std::vector<float>&k,const std::vector<float>&v,int groups,ggml_type kt,int bits, bool causal = false, int tail = 0, bool tiled = false, bool prefill = false, bool mask_tiles = false,
+        int n_head = 8, int n_head_kv = 2) {
     require((groups==4||groups==8)&&(bits==4||bits==8),"Invalid plane format");
+    const int width = 256 * n_head_kv;
     const ggml_type vt=bits==4?GGML_TYPE_Q4_0:GGML_TYPE_Q8_0;
     const int block_bytes=bits==4?18:34,chunk_bytes=256*block_bytes;
     auto a=std::make_unique<variant>();a->kt=kt;a->vt=vt;
     a->ctx.reset(ggml_init({2*1024*1024,nullptr,true}));require(bool(a->ctx),"Plane context failed");auto ctx=a->ctx.get();
-    auto qr=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,256,8,m),kr=ggml_new_tensor_3d(ctx,kt,256,2,kv);
-    auto vr=ggml_new_tensor_3d(ctx,GGML_TYPE_I8,chunk_bytes,kv/32,2);
+    auto qr=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,256,n_head,m),kr=ggml_new_tensor_3d(ctx,kt,256,n_head_kv,kv);
+    auto vr=ggml_new_tensor_3d(ctx,GGML_TYPE_I8,chunk_bytes,kv/32,n_head_kv);
     auto mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F16,kv,m);auto qp=ggml_permute(ctx,qr,0,2,1,3),kp=ggml_permute(ctx,kr,0,2,1,3);
-    auto * f16 = causal ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 2, kv) : nullptr;
+    auto * f16 = causal ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, n_head_kv, kv) : nullptr;
     auto * masked_v = f16 ? ggml_permute(ctx, f16, 0, 2, 1, 3) : nullptr;
     ggml_tensor * exact_k = nullptr, * exact_v = nullptr, * slots = nullptr, * scratch = nullptr, * map = nullptr;
     if (prefill && causal) {
-        masked_v = ggml_reshape_2d(ctx, f16, 512, kv);
+        masked_v = ggml_reshape_2d(ctx, f16, width, kv);
         map = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (kv / 32) * (mask_tiles ? 1 + m : 1));
     }
     if (tail > 0) {
-        exact_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 2, kv);
-        exact_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 2, kv);
+        exact_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, n_head_kv, kv);
+        exact_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, n_head_kv, kv);
         slots = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv + (tiled ? kv / 32 : 0), m);
-        scratch = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 512, 32);
+        scratch = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, width, 32);
         map = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv / 32);
         a->out = ggml_vk_flash_attn_vplane_tail(ctx, qp, kp, vr, mask,
             ggml_permute(ctx, exact_k, 0, 2, 1, 3), ggml_permute(ctx, exact_v, 0, 2, 1, 3),
@@ -133,7 +136,7 @@ static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,con
     a->graph=ggml_new_graph_custom(ctx,128,false);ggml_build_forward_expand(a->graph,a->out);require(ggml_backend_supports_op(gpu,a->out),"Raw plane FA unsupported");
     a->buffer.reset(ggml_backend_alloc_ctx_tensors(ctx,gpu));require(bool(a->buffer),"Plane allocation failed");
     std::vector<float> raw(v.size());const int blocks=kv/32;
-    for(int h=0;h<2;++h)for(int b=0;b<blocks;++b)for(int d=0;d<256;++d)for(int t=0;t<32;++t)raw[t+32*(d+256*(b+blocks*h))]=v[d+256*(h+2*(b*32+t))];
+    for(int h=0;h<n_head_kv;++h)for(int b=0;b<blocks;++b)for(int d=0;d<256;++d)for(int t=0;t<32;++t)raw[t+32*(d+256*(b+blocks*h))]=v[d+256*(h+n_head_kv*(b*32+t))];
     upload(qr,q);a->k=upload(kr,k);
     if (f16) {
         // Distinguish V8 reads from reads of partially visible F16 blocks.
@@ -145,7 +148,7 @@ static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,con
     require(traits->from_float_ref&&traits->to_float,"Missing canonical quantizer");traits->from_float_ref(raw.data(),canonical.data(),raw.size());
     traits->to_float(canonical.data(),raw.data(),raw.size());
     std::vector<uint8_t> packed(ggml_nbytes(vr),0);
-    for(int h=0;h<2;++h)for(int b=0;b<blocks;++b)for(int d=0;d<256;++d){
+    for(int h=0;h<n_head_kv;++h)for(int b=0;b<blocks;++b)for(int d=0;d<256;++d){
         auto src=canonical.data()+block_bytes*(d+256*(b+blocks*h));auto dst=packed.data()+chunk_bytes*(b+blocks*h);std::memcpy(dst+2*d,src,2);
         for(int t=0;t<32;++t){int g=t%groups,c=t/groups;
             if(bits==8){dst[512+(g*64+d/4)*(128/groups)+(c/4)*16+(d%4)*4+c%4]=src[2+t];}
@@ -154,14 +157,14 @@ static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,con
     }
     ggml_backend_tensor_set(vr,packed.data(),0,packed.size());std::vector<uint8_t> back(packed.size());ggml_backend_tensor_get(vr,back.data(),0,back.size());require(back==packed,"Plane full readback differs");
     a->v.resize(v.size());
-    for(int h=0;h<2;++h)for(int b=0;b<blocks;++b)for(int d=0;d<256;++d){
+    for(int h=0;h<n_head_kv;++h)for(int b=0;b<blocks;++b)for(int d=0;d<256;++d){
         auto src=back.data()+chunk_bytes*(b+blocks*h);ggml_fp16_t scale;std::memcpy(&scale,src+2*d,2);
         for(int t=0;t<32;++t){int g=t%groups,c=t/groups,code;
             if(bits==8){int8_t value;std::memcpy(&value,src+512+(g*64+d/4)*(128/groups)+(c/4)*16+(d%4)*4+c%4,1);code=value;}
             else {code=int((src[512+(g*64+d/4)*(64/groups)+(d%4)*(16/groups)+c/2]>>(4*(c%2)))&15)-8;}
             float value=ggml_fp16_to_fp32(scale)*code;
             require(value==raw[t+32*(d+256*(b+blocks*h))],"Plane decode differs from canonical GGML reference");
-            a->v[d+256*(h+2*(b*32+t))]=value;
+            a->v[d+256*(h+n_head_kv*(b*32+t))]=value;
         }
     }
     const int history=kv>1024?kv-256:kv-m,window=kv==768?(m==3?513:512):0;std::vector<ggml_fp16_t> masks(size_t(kv)*m);
@@ -172,8 +175,8 @@ static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,con
         for (int tile = 0; tile < tiles; ++tile) {
             values[tile] = tile % 3 == 0 ? tile : -1;
             if (values[tile] >= 0) {
-                const size_t begin = size_t(tile) * 32 * 512;
-                std::copy_n(a->masked_v.begin() + begin, 32 * 512, a->v.begin() + begin);
+                const size_t begin = size_t(tile) * 32 * width;
+                std::copy_n(a->masked_v.begin() + begin, 32 * width, a->v.begin() + begin);
             }
             for (int row = 0; mask_tiles && row < m; ++row) {
                 values[size_t(1 + row) * tiles + tile] =
@@ -186,8 +189,8 @@ static std::unique_ptr<variant> make_time_fa(ggml_backend_t gpu,int kv,int m,con
         a->exact_k = upload(exact_k, k);
         a->exact_v = upload(exact_v, v);
         const int dirty_tile = kv == 768 ? 12 : 1;
-        const size_t offset = size_t(dirty_tile) * 32 * 512;
-        std::vector<float> dirty(v.begin() + offset, v.begin() + offset + 32 * 512);
+        const size_t offset = size_t(dirty_tile) * 32 * width;
+        std::vector<float> dirty(v.begin() + offset, v.begin() + offset + 32 * width);
         const auto scratch_values = upload(scratch, dirty);
         std::copy(scratch_values.begin(), scratch_values.end(), a->v.begin() + offset);
         std::vector<int32_t> tile_map(kv / 32, -1);
@@ -463,6 +466,30 @@ static void check_vplane_prefill(ggml_backend_t gpu) {
     }
 }
 
+static void check_vplane_mqa(ggml_backend_t gpu) {
+    constexpr int n_head = 16, n_head_kv = 1;
+    for (const auto & [kv, rows] : std::array<std::array<int, 2>, 3>{{{4096, 1}, {512, 37}, {2048, 257}}}) {
+        const auto q = input(size_t(256) * n_head * rows, 0x8321u + rows);
+        const auto k = input(size_t(256) * n_head_kv * kv, 0x8322u + rows);
+        const auto v = input(size_t(256) * n_head_kv * kv, 0x8323u + rows);
+        const bool prefill = rows > 1;
+        auto a = make_time_fa(gpu, kv, rows, q, k, v, 4, GGML_TYPE_Q8_0, 8,
+                              prefill, 0, false, prefill, prefill, n_head, n_head_kv);
+        for (auto & value : a->v) {
+            value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(value));
+        }
+        const auto ref = reference(q, a->k, a->v, kv, rows, nullptr, 0, nullptr, nullptr, n_head, n_head_kv);
+        compute(gpu, a->graph);
+        const auto values = read(a->out);
+        compute(gpu, a->graph);
+        require(values == read(a->out), "MQA output changed on repeat");
+        const auto error = compare(values, ref);
+        require(error.nrmse <= .03 && error.max_abs <= .02, "MQA FP64 numerical contract failed");
+        std::cout << "VPLANE_MQA_OK kv=" << kv << " rows=" << rows << " nrmse=" << error.nrmse
+                  << " max_abs=" << error.max_abs << '\n';
+    }
+}
+
 int main(int argc, char ** argv) {
     try {
         contract_tests();
@@ -470,13 +497,18 @@ int main(int argc, char ** argv) {
         const bool measure_tail = argc == 2 && std::string(argv[1]) == "--tail-perf";
         const bool long_kv = argc == 2 && std::string(argv[1]) == "--gpu-long";
         const bool prefill = argc == 2 && std::string(argv[1]) == "--gpu-prefill";
-        require(argc >= 2 && (std::string(argv[1]) == "--gpu" || long_kv || measure_tail || prefill),
-                "Usage: test-vulkan-vplane [--contract | --gpu [reference.bin] | --gpu-long | --tail-perf | --gpu-prefill]");
+        const bool mqa = argc == 2 && std::string(argv[1]) == "--gpu-mqa";
+        require(argc >= 2 && (std::string(argv[1]) == "--gpu" || long_kv || measure_tail || prefill || mqa),
+                "Usage: test-vulkan-vplane [--contract | --gpu [reference.bin] | --gpu-long | --tail-perf | --gpu-prefill | --gpu-mqa]");
         ggml_backend_load_all();
         auto device = ggml_backend_dev_by_name("Vulkan0");
         require(device != nullptr, "Vulkan0 missing");
         backend_owner gpu(ggml_backend_dev_init(device, nullptr), ggml_backend_free);
         require(bool(gpu), "Vulkan initialization failed");
+        if (mqa) {
+            check_vplane_mqa(gpu.get());
+            return 0;
+        }
         if (prefill) {
             check_vplane_prefill(gpu.get());
             return 0;

@@ -21,6 +21,7 @@ void main() {
     const uint index = gl_WorkGroupID.y;
     const uint head = gl_WorkGroupID.z;
     const uint pair = gl_LocalInvocationID.x;
+    const uint row_stride = gl_NumWorkGroups.z * 128u;
 
     int tile = int(index);
     uint live = 0xffffffffu;
@@ -41,7 +42,7 @@ void main() {
                 const uint src = uint(row) * p.incoming_stride + head * 256u + pair * 2u;
                 value = packHalf2x16(vec2(values[src], values[src + 1u]));
             } else if (raw_slot >= 0 && uint(raw_slot) < p.scratch_tiles) {
-                value = scratch[(uint(raw_slot) * 32u + lane) * 256u + head * 128u + pair];
+                value = scratch[(uint(raw_slot) * 32u + lane) * row_stride + head * 128u + pair];
             } else {
                 const uint time = lane / 4u;
                 const uint column = pair * 2u;
@@ -59,6 +60,6 @@ void main() {
                 value = packHalf2x16(vec2(code) * scale);
             }
         }
-        output_v[(index * 32u + lane) * 256u + head * 128u + pair] = value;
+        output_v[(index * 32u + lane) * row_stride + head * 128u + pair] = value;
     }
 }

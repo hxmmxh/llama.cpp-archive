@@ -721,7 +721,7 @@ void main() {
                         Vf = FLOAT_TYPEV4(data_v_tail[index]);
                     } else if (use_f16_v) {
                         const uint row = PV_PLANE_F16_TILE_MAP ? uint(f16_slot) * 32u + vcol % 32u : vcol;
-                        const uint index = (2 * row + iv2) * (HSV / 4) + d * D_split + d_tid;
+                        const uint index = (p.nev2 * row + iv2) * (HSV / 4) + d * D_split + d_tid;
                         Vf = FLOAT_TYPEV4(data_vplane_f16[index]);
                     } else if (tail_block) {
                         const uint chunk_byte = (v_offset + j * HSV) * (PV_PLANE_Q4 ? 18 : 34);

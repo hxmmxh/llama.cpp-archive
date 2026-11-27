@@ -82,6 +82,7 @@ struct llama_hparams {
     uint32_t n_value_expert_used = 0;
 
     // TODO: this needs to be reworked
+    int32_t  kv_source_layer = -1; // later full-attention layers share this layer's cache
     int32_t  n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
 
     // different head size for full_attention and SWA layers
@@ -174,6 +175,9 @@ struct llama_hparams {
     float    yarn_beta_slow   =  1.0f;
 
     std::array<int, 4> rope_sections;
+    std::array<int, 4> rope_sections_swa = {};
+    bool rope_interleaved = false;
+    bool rope_interleaved_swa = false;
 
     enum llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 

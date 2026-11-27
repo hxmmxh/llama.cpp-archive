@@ -217,7 +217,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
-    if (arch == LLM_ARCH_LLAMA4) {
+    if (arch == LLM_ARCH_SPARK3) {
+        n_layer = 4;
+    } else if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
@@ -391,7 +393,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
-    if (arch == LLM_ARCH_MAION_CODER) {
+    if (arch == LLM_ARCH_SPARK3) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 0});
+        ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYER, int32_t(1));
+    } else if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
     } else if (arch == LLM_ARCH_BEAM) {
         std::vector<uint32_t> pattern;
@@ -489,7 +494,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
     // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
     // summing to n_rot / 2 (n_rot is 64 in this fixture)
-    if (arch == LLM_ARCH_BAILINGMOE3) {
+    if (arch == LLM_ARCH_SPARK3) {
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, uint32_t(32));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<int32_t>{6, 5, 5, 0});
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS_SWA, std::vector<int32_t>{22, 21, 21, 0});
+        ms.add_kv(LLM_KV_ROPE_INTERLEAVED, true);
+        ms.add_kv(LLM_KV_ROPE_INTERLEAVED_SWA, true);
+    } else if (arch == LLM_ARCH_BAILINGMOE3) {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 12, 12, 0}));
     } else {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));

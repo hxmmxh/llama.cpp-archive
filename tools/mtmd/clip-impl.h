@@ -60,6 +60,10 @@
 #define KEY_PREPROC_TILE_SIZE       "clip.vision.preproc_tile_size"
 #define KEY_PREPROC_MAX_PIXELS_TOLERANCE "clip.vision.preproc_max_pixels_tolerance"
 #define KEY_PATCH_SIZE              "clip.vision.patch_size"
+#define KEY_VISION_ROPE_THETA       "clip.vision.rope.freq_base"
+#define KEY_VISION_ROPE_ALPHA       "clip.vision.rope.freq_scale"
+#define KEY_VISION_START_TOKEN_ID   "clip.vision.start_token_id"
+#define KEY_VISION_END_TOKEN_ID     "clip.vision.end_token_id"
 #define KEY_IMAGE_MEAN              "clip.vision.image_mean"
 #define KEY_IMAGE_STD               "clip.vision.image_std"
 #define KEY_IMAGE_RESIZE_ALGO       "clip.vision.image_resize_algo"
@@ -492,6 +496,7 @@ enum projector_type {
     PROJECTOR_TYPE_GLM_EDGE,
     PROJECTOR_TYPE_QWEN2VL,
     PROJECTOR_TYPE_QWEN3VL,
+    PROJECTOR_TYPE_SPARK3,
     PROJECTOR_TYPE_LING3VL,
     PROJECTOR_TYPE_STEP3VL,
     PROJECTOR_TYPE_GEMMA3,
@@ -571,6 +576,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_QWEN2VL,           "qwen2vl_merger"},
     { PROJECTOR_TYPE_QWEN25VL,          "qwen2.5vl_merger"},
     { PROJECTOR_TYPE_QWEN3VL,           "qwen3vl_merger"},
+    { PROJECTOR_TYPE_SPARK3,            "spark3"},
     { PROJECTOR_TYPE_LING3VL,           "ling3vl"},
     { PROJECTOR_TYPE_STEP3VL,           "step3vl"},
     { PROJECTOR_TYPE_GEMMA3,            "gemma3"},

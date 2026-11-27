@@ -271,7 +271,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,  hparams.n_rel_attn_bkts);
     add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,            hparams.rope_pattern, true);
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
-    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE || model->arch == LLM_ARCH_SPARK3) {
         // never collapsed to a scalar: the loaders read a scalar as a period
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>(
                 hparams.is_swa_impl.begin(), hparams.is_swa_impl.begin() + hparams.n_layer_all));
@@ -369,6 +369,12 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ROPE_DIMENSION_COUNT,              hparams.n_rot_full);
     add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA,          hparams.n_rot_swa);
     add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,           hparams.rope_sections);
+    if (model->arch == LLM_ARCH_SPARK3) {
+        add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYER,         hparams.kv_source_layer);
+        add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS_SWA,        hparams.rope_sections_swa);
+        add_kv(LLM_KV_ROPE_INTERLEAVED,                  hparams.rope_interleaved);
+        add_kv(LLM_KV_ROPE_INTERLEAVED_SWA,              hparams.rope_interleaved_swa);
+    }
     add_kv(LLM_KV_ROPE_SECTION_ORDER,                llama_rope_section_order_name(hparams.rope_section_order));
     add_kv(LLM_KV_ROPE_FREQ_BASE,                    hparams.rope_freq_base_train);
     add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,                hparams.rope_freq_base_train_swa);

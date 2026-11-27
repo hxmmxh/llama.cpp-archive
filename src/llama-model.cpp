@@ -364,6 +364,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_step35(params);
         case LLM_ARCH_SPARK2_5:
             return new llama_model_spark2_5(params);
+        case LLM_ARCH_SPARK3:
+            return new llama_model_spark3(params);
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
@@ -3254,6 +3256,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     }
 
+                    if (hparams.kv_source_layer >= 0) {
+                        reuse = [&](uint32_t il) {
+                            return hparams.has_kv(il) ? -1 : hparams.kv_source_layer;
+                        };
+                    }
+
                     if (mtp_on_hybrid_qwen || mtp_on_hybrid_nemotron) {
                         filter = [&](uint32_t il) { return il >= hparams.n_layer(); };
                     }
@@ -3663,6 +3671,13 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_HRM_TEXT:
         case LLM_ARCH_BEAM:
         case LLM_ARCH_KOLIBRI1:
+            return LLAMA_ROPE_TYPE_NEOX;
+
+        case LLM_ARCH_SPARK3:
+            if (model->hparams.rope_sections[0] || model->hparams.rope_sections_swa[0]) {
+                return model->hparams.rope_interleaved || model->hparams.rope_interleaved_swa
+                    ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_MROPE;
+            }
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:

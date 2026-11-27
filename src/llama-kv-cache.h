@@ -165,6 +165,8 @@ public:
     uint32_t get_n_stream() const;
     bool has_resident_swa_streams() const { return resident_swa_entries > 0; }
 
+    bool uses_token_swa() const;
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;
@@ -494,6 +496,7 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_kq_mask_tail(ggml_tensor * dst, const llama_ubatch * ubatch, int64_t p_min, uint32_t bulk_rows) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;

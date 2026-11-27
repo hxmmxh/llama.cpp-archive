@@ -289,6 +289,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "SmolLM3ForCausalLM": "llama",
     "SopranoTextModel": "soprano",
     "Spark2_5ForCausalLM": "spark2_5",
+    "Spark3ForCausalLM": "spark3",
     "SolarOpenForCausalLM": "glm",
     "StableLMEpochForCausalLM": "stablelm",
     "StableLmForCausalLM": "stablelm",
@@ -319,6 +320,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
 
 
 MMPROJ_MODEL_MAP: dict[str, str] = {
+    "Spark3ForCausalLM": "spark3",
     "AudioFlamingo3ForConditionalGeneration": "ultravox",
     "ClefModel": "clef",
     "CogVLMForCausalLM": "cogvlm",

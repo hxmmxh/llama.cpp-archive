@@ -864,7 +864,8 @@ ggml_tensor * clip_graph::build_rope_2d(
     ggml_tensor * pos_a, // first half
     ggml_tensor * pos_b, // second half
     const float freq_base,
-    const bool interleave_freq
+    const bool interleave_freq,
+    const float freq_scale
 ) {
     const int64_t n_dim = cur->ne[0];
 
@@ -888,7 +889,7 @@ ggml_tensor * clip_graph::build_rope_2d(
         nullptr,    // freq factors
         n_dim/2,    // n_dims
         0, 0, freq_base,
-        1.0f, 0.0f, 1.0f, 0.0f, 0.0f
+        freq_scale, 0.0f, 1.0f, 0.0f, 0.0f
     );
 
     // second half, dims [n_dim/2, n_dim)
@@ -899,7 +900,7 @@ ggml_tensor * clip_graph::build_rope_2d(
         nullptr,    // freq factors
         n_dim/2,    // n_dims
         0, 0, freq_base,
-        freq_scale_odd,
+        freq_scale * freq_scale_odd,
         0.0f, 1.0f, 0.0f, 0.0f
     );
     cur = ggml_rope_set_offset(cur, n_dim/2);
@@ -1022,6 +1023,10 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
         case PROJECTOR_TYPE_QWEN25VL:
             {
                 builder = std::make_unique<clip_graph_qwen2vl>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_SPARK3:
+            {
+                builder = std::make_unique<clip_graph_spark3>(ctx, img);
             } break;
         case PROJECTOR_TYPE_QWEN3VL:
             {
@@ -1860,6 +1865,38 @@ struct clip_model_loader {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
                             LOG_WRN("%s: if you encounter problems with accuracy, try adding --image-min-tokens 1024\n", __func__);
                             LOG_WRN("%s: more info: https://github.com/ggml-org/llama.cpp/issues/16842\n\n", __func__);
+                        }
+                    } break;
+                case PROJECTOR_TYPE_SPARK3:
+                    {
+                        hparams.n_merge = 2;
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        hparams.image_resize_pad = PAD_NONE;
+                        hparams.image_round_half_even = true;
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        if (hparams.patch_size <= 0 || hparams.patch_size > 8192) {
+                            throw std::runtime_error("invalid Spark3 vision patch size");
+                        }
+                        const int64_t patch_area = 4LL * hparams.patch_size * hparams.patch_size;
+                        const auto pixel_limit = [&](int tokens, int pixels) {
+                            const int64_t limit = tokens > 0 ? tokens * patch_area : pixels;
+                            if (limit < patch_area || limit > INT32_MAX) {
+                                throw std::runtime_error("invalid Spark3 vision pixel limit");
+                            }
+                            return int(limit);
+                        };
+                        hparams.image_min_pixels = pixel_limit(hparams.custom_image_min_tokens, hparams.image_min_pixels);
+                        hparams.image_max_pixels = pixel_limit(hparams.custom_image_max_tokens, hparams.image_max_pixels);
+                        hparams.set_warmup_n_tokens(144);
+                        hparams.rope_theta = 10000.0f;
+                        get_f32(KEY_VISION_ROPE_THETA, hparams.rope_theta, false);
+                        get_f32(KEY_VISION_ROPE_ALPHA, hparams.rope_alpha, false);
+                        get_u32(KEY_VISION_START_TOKEN_ID, hparams.vision_start_token_id, false);
+                        get_u32(KEY_VISION_END_TOKEN_ID, hparams.vision_end_token_id, false);
+                        if (!std::isfinite(hparams.rope_theta) || hparams.rope_theta <= 0 ||
+                            !std::isfinite(hparams.rope_alpha) || hparams.rope_alpha <= 0) {
+                            throw std::runtime_error("invalid Spark3 vision RoPE parameters");
                         }
                     } break;
                 case PROJECTOR_TYPE_SENSENOVA_U1:
@@ -2764,6 +2801,7 @@ struct clip_model_loader {
                     model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
                 } break;
+            case PROJECTOR_TYPE_SPARK3:
             case PROJECTOR_TYPE_LING3VL:
                 {
                     model.mm_input_norm_w = get_tensor(TN_MM_INP_NORM);        // merger.norm
@@ -2772,6 +2810,35 @@ struct clip_model_loader {
                     model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
                     model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));  // linear_proj.2
                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                    if (model.proj_type == PROJECTOR_TYPE_SPARK3) {
+                        const int64_t embd = hparams.n_embd;
+                        const int64_t ff = hparams.n_ff;
+                        const int64_t proj = hparams.projection_dim;
+                        const int64_t patch = hparams.patch_size;
+                        const int64_t grid = hparams.image_size / patch;
+                        const auto has_shape = [](const ggml_tensor * t, int64_t n0, int64_t n1 = 1, int64_t n2 = 1, int64_t n3 = 1) {
+                            return t && t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == n2 && t->ne[3] == n3;
+                        };
+                        if (hparams.n_head <= 0 || embd % (int64_t(hparams.n_head) * 4) ||
+                            hparams.image_size % patch || grid <= 0 ||
+                            !has_shape(model.patch_embeddings_0, patch, patch, 3, embd) ||
+                            !has_shape(model.patch_bias, embd) || !has_shape(model.position_embeddings, embd, grid * grid) ||
+                            !has_shape(model.mm_input_norm_w, embd) || !has_shape(model.mm_input_norm_b, embd) ||
+                            !has_shape(model.mm_0_w, 4 * embd, 4 * embd) || !has_shape(model.mm_0_b, 4 * embd) ||
+                            !has_shape(model.mm_1_w, 4 * embd, proj) || !has_shape(model.mm_1_b, proj)) {
+                            throw std::runtime_error("invalid Spark3 vision embedding or merger dimensions");
+                        }
+                        for (const auto & layer : model.layers) {
+                            if (!has_shape(layer.qkv_w, embd, 3 * embd) || !has_shape(layer.qkv_b, 3 * embd) ||
+                                !has_shape(layer.o_w, embd, embd) || !has_shape(layer.o_b, embd) ||
+                                !has_shape(layer.ln_1_w, embd) || !has_shape(layer.ln_1_b, embd) ||
+                                !has_shape(layer.ln_2_w, embd) || !has_shape(layer.ln_2_b, embd) ||
+                                !has_shape(layer.ff_up_w, embd, ff) || !has_shape(layer.ff_up_b, ff) ||
+                                !has_shape(layer.ff_down_w, ff, embd) || !has_shape(layer.ff_down_b, embd)) {
+                                throw std::runtime_error("invalid Spark3 vision block dimensions");
+                            }
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_MIMOVL:
                 {
@@ -4442,6 +4509,7 @@ int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_SENSENOVA_U1:
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
@@ -4474,6 +4542,7 @@ int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_SENSENOVA_U1:
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
@@ -4562,6 +4631,7 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_SENSENOVA_U1:
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_EXAONE4_5:
@@ -5404,6 +5474,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
 
                 set_input_i32("positions", positions);
             } break;
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_STEP3VL:
             {
                 std::vector<int32_t> pos_data(n_pos);
@@ -6612,6 +6683,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_QWEN3VL:
             // main path + deepstack paths
             return ctx->model.mm_1_b->ne[0] * (1 + ctx->model.n_deepstack_layers);
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_LING3VL:
             return ctx->model.mm_1_b->ne[0];
         case PROJECTOR_TYPE_MIMOVL:

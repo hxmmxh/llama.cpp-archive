@@ -68,6 +68,10 @@ static inline ggml_vk_vplane_config ggml_vk_vplane_tuning(
             long_kv && (bits == 4 ? (rows >= 4 || (rows == 2 && kv >= 65536)) : (rows == 8 && kv < 65536))};
 }
 
+static inline bool ggml_vk_vplane_head_layout(int64_t n_q, int64_t n_kv) {
+    return (n_q == 8 && n_kv == 2) || (n_q == 16 && n_kv == 1);
+}
+
 static inline bool ggml_vk_vplane_inputs(const ggml_tensor * q, const ggml_tensor * k,
                                          const ggml_tensor * v, const ggml_tensor * mask, int bits,
                                          int64_t max_rows = GGML_VK_VPLANE_MAX_QUERY_ROWS) {
@@ -77,18 +81,20 @@ static inline bool ggml_vk_vplane_inputs(const ggml_tensor * q, const ggml_tenso
     }
     const int64_t kv = k->ne[1], rows = q->ne[1];
     if (kv < 32 || kv > GGML_VK_VPLANE_MAX_KV || kv % 32 != 0 || rows < 1 || rows > max_rows ||
-        q->ne[0] != 256 || q->ne[2] != 8 || q->ne[3] != 1 ||
-        k->ne[0] != 256 || k->ne[2] != 2 || k->ne[3] != 1 ||
-        v->ne[0] != ggml_vk_vplane_tile_bytes(bits) || v->ne[1] != kv / 32 || v->ne[2] != 2 || v->ne[3] != 1) {
+        q->ne[0] != 256 || q->ne[3] != 1 || !ggml_vk_vplane_head_layout(q->ne[2], k->ne[2]) ||
+        k->ne[0] != 256 || k->ne[3] != 1 ||
+        v->ne[0] != ggml_vk_vplane_tile_bytes(bits) || v->ne[1] != kv / 32 || v->ne[2] != k->ne[2] || v->ne[3] != 1) {
         return false;
     }
     const size_t k_row = 8 * ggml_type_size(k->type);
-    if (q->nb[0] != 4 || q->nb[2] != 1024 || q->nb[1] != 8192 || q->nb[3] != 8192 * size_t(rows) ||
-        k->nb[0] != ggml_type_size(k->type) || k->nb[2] != k_row || k->nb[1] != 2 * k_row ||
-        k->nb[3] < 2 * k_row * size_t(kv) ||
+    const size_t q_stride = 1024 * q->ne[2];
+    const size_t k_stride = k_row * k->ne[2];
+    if (q->nb[0] != 4 || q->nb[2] != 1024 || q->nb[1] != q_stride || q->nb[3] != q_stride * size_t(rows) ||
+        k->nb[0] != ggml_type_size(k->type) || k->nb[2] != k_row || k->nb[1] != k_stride ||
+        k->nb[3] < k_stride * size_t(kv) ||
         v->nb[0] != 1 || v->nb[1] != size_t(v->ne[0]) ||
         v->nb[2] < v->nb[1] * size_t(v->ne[1]) || v->nb[2] % v->nb[1] != 0 ||
-        v->nb[3] != 2 * v->nb[2]) {
+        v->nb[3] != size_t(v->ne[2]) * v->nb[2]) {
         return false;
     }
     return !mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] == kv && mask->ne[1] == rows &&
@@ -107,11 +113,12 @@ static inline bool ggml_vk_vplane_masked_v_inputs(
         const int64_t tiles = k->ne[1] / 32;
         return map->type == GGML_TYPE_I32 && (map->ne[0] == tiles || map->ne[0] == tiles * (1 + mask->ne[1])) &&
             ggml_is_vector(map) && ggml_is_contiguous(map) &&
-            v->ne[0] == 512 && v->ne[1] % 32 == 0 && v->ne[2] == 1 && v->ne[3] == 1 &&
+            v->ne[0] == 256 * k->ne[2] && v->ne[1] % 32 == 0 && v->ne[2] == 1 && v->ne[3] == 1 &&
             ggml_is_contiguous(v);
     }
-    return v->ne[0] == 256 && v->ne[1] == k->ne[1] && v->ne[2] == 2 && v->ne[3] == 1 &&
-        v->nb[0] == 2 && v->nb[1] == 1024 && v->nb[2] == 512 && v->nb[3] >= 1024 * size_t(k->ne[1]);
+    const size_t stride = 512 * k->ne[2];
+    return v->ne[0] == 256 && v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2] && v->ne[3] == 1 &&
+        v->nb[0] == 2 && v->nb[1] == stride && v->nb[2] == 512 && v->nb[3] >= stride * size_t(k->ne[1]);
 }
 
 static inline bool ggml_vk_vplane_integer_pv(
@@ -120,7 +127,7 @@ static inline bool ggml_vk_vplane_integer_pv(
 }
 
 // Returns null for an unsupported input contract. Check Vulkan supports_op too.
-// V is [chunk_bytes, kv / 32, 2] I8 storage. A model cache keeps its packing across query widths.
+// V is [chunk_bytes, kv / 32, n_head_kv] I8 storage.
 static inline ggml_tensor * ggml_vk_flash_attn_vplane(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k,
                                                      ggml_tensor * v, ggml_tensor * mask, int bits, float scale,
                                                      uint32_t groups = 0, ggml_tensor * masked_v = nullptr,
@@ -153,7 +160,7 @@ static inline bool ggml_vk_vplane_tail_inputs(
         const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask,
         const ggml_tensor * kt, const ggml_tensor * vt, const ggml_tensor * slots,
         const ggml_tensor * scratch, const ggml_tensor * map, int bits, bool tiled = false) {
-    if (!mask || !scratch || !map || !kt || !vt || !slots ||
+    if (!mask || !scratch || !map || !kt || !vt || !slots || k->ne[2] != 2 ||
         !ggml_vk_vplane_inputs(q, k, v, mask, bits, tiled ? GGML_VK_VPLANE_MAX_TAIL_ROWS : INT32_MAX) ||
         !ggml_vk_vplane_masked_v_inputs(scratch, map, k, mask) || map->ne[0] != k->ne[1] / 32 ||
         slots->type != GGML_TYPE_I32 || !ggml_is_contiguous(slots) ||
@@ -212,7 +219,7 @@ static inline ggml_tensor * ggml_vk_vplane_gather_v8(
         ggml_context * ctx, ggml_tensor * packed, ggml_tensor * meta, ggml_tensor * scratch,
         ggml_tensor * incoming = nullptr) {
     const int64_t tiles = incoming ? meta->ne[1] : meta->ne[0];
-    auto * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 512, 32 * tiles);
+    auto * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256 * packed->ne[2], 32 * tiles);
     result->op = GGML_OP_VPLANE_GATHER_V8;
     result->src[0] = packed;
     result->src[1] = meta;

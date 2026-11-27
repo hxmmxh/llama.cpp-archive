@@ -100,6 +100,9 @@ struct clip_hparams {
 
     float eps = 1e-6;
     float rope_theta = 0.0;
+    float rope_alpha = 1.0f;
+    int32_t vision_start_token_id = -1;
+    int32_t vision_end_token_id = -1;
 
     float swiglu_clamp = 0.0f;
     int32_t n_expert_used = 0;

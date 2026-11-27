@@ -753,6 +753,24 @@ struct mtmd_context {
                     img_end = "<|vision_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_SPARK3:
+                {
+                    const auto & hparams = *clip_get_hparams(ctx_v);
+                    if (vocab) {
+                        const auto get_marker = [&](llama_token id) -> std::string {
+                            if (id == LLAMA_TOKEN_NULL) {
+                                return {};
+                            }
+                            if (id < 0 || id >= llama_vocab_n_tokens(vocab) || !llama_vocab_is_control(vocab, id)) {
+                                throw std::runtime_error("invalid Spark3 vision boundary token");
+                            }
+                            return llama_vocab_get_text(vocab, id);
+                        };
+                        img_beg = get_marker(hparams.vision_start_token_id);
+                        img_end = get_marker(hparams.vision_end_token_id);
+                    }
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_MINIMAX_M3:
                 {
                     // ]<]start of image[>[ ... (image embeddings) ... ]<]end of image[>[

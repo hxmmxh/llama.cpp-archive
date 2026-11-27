@@ -553,6 +553,12 @@ public:
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
 
+    ggml_tensor * spark3_tail_mask = nullptr;
+    uint32_t spark3_tail_bulk_rows = 0;
+    ggml_tensor * ced_vplane = nullptr;
+    ggml_tensor * ced_vplane_scratch = nullptr;
+    ggml_tensor * ced_vplane_unpacked = nullptr;
+
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
 
@@ -816,6 +822,11 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+struct llm_graph_spark3_ced {
+    int32_t rows_after = -1; // -1 selects full prefill
+    int32_t tail_skip = -1;  // -1 selects layerwise bounds, otherwise one cut per ubatch
+};
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -862,6 +873,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    llm_graph_spark3_ced spark3_ced;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -898,7 +911,9 @@ struct llm_graph_params {
             return false;
         }
 
-        if (n_outputs != other.n_outputs) {
+        if (n_outputs != other.n_outputs ||
+            spark3_ced.rows_after != other.spark3_ced.rows_after ||
+            spark3_ced.tail_skip != other.spark3_ced.tail_skip) {
             return false;
         }
 
@@ -1394,7 +1409,7 @@ struct llm_graph_context {
             ggml_tensor * mask,    // [n_kv], kq_mask if null
                     int   il) const;
 
-    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
+    llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa(uint32_t spark3_tail_bulk_rows = 0) const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
 
@@ -1411,7 +1426,9 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+               uint32_t   q_offset = 0,
+               uint32_t   kv_offset = 0) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 

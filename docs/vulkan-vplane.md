@@ -14,9 +14,9 @@ packed input has no CPU or other-backend fallback.
 
 ## Layout and scope
 
-- Q: F32, D=256, eight query heads, interleaved heads before permutation.
-- K: Q8_0 for V8 or Q4_0 for V4, D=256, two KV heads, channel32 quantization.
-- V: contiguous I8 storage `[chunk_bytes, kv/32, 2]`, with 8704 bytes per V8
+- Q: F32, D=256, interleaved heads before permutation. Supported query/KV head counts are 8/2 and 16/1.
+- K: Q8_0 for V8 or Q4_0 for V4, D=256, channel32 quantization.
+- V: contiguous I8 storage `[chunk_bytes, kv/32, n_head_kv]`, with 8704 bytes per V8
   chunk or 4608 bytes per V4 chunk. Each chunk is 32 tokens for one KV head.
   The first 512 bytes contain 256 F16 scales. The rest contain signed Q8 codes
   or Q4_0 nibbles (decoded as code minus eight).
@@ -47,6 +47,7 @@ Use `-ctk q8_0 -ctv q8_0 -fa on` for V8 or
 `-ctk q4_0 -ctv q4_0 -fa on` for V4. `--kv-v-token32` remains accepted and `--no-kv-v-token32` disables the packed path. Set
 `GGML_VK_DISABLE_COOPMAT=1` for a single-sequence Spark D256/GQA4 context
 with KV layers on an Arc 140T. SWA K/V default to F16, so only global layers are packed. The explicit flags `--cache-type-k-swa f16 --cache-type-v-swa f16` preserve that selection. `llama-bench` uses the same defaults and accepts both token32 switches.
+
 Packed V supports 1 to 8 queries per microbatch, including target verification
 with 1 to 7 speculative draft tokens. The packed model cache keeps the same
 four-way layout across query widths, including at 64K and longer contexts.
@@ -101,6 +102,9 @@ V8/F16 cases against an independent FP64 reference. The reference file
 contains consecutive F32 outputs in test shape order, V8 then V4 per shape.
 Numerical limits are NRMSE 3% / max absolute 0.02 against decoded-input FP64,
 and NRMSE 1% / max absolute 0.01 against historical GPU outputs.
+
+`test-vulkan-vplane --gpu-mqa` verifies the 16/1 V8 path against an FP64
+reference at one decode width and two masked prefill widths.
 
 The private constructor marks the attention operation, not its input tensor.
 The packed dispatch is validated separately from ordinary Flash Attention;

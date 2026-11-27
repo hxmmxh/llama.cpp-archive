@@ -23,7 +23,8 @@ void main() {
     }
     const uint head = gl_WorkGroupID.z;
     const uint pair = gl_LocalInvocationID.x;
-    const uint src = (COMPACT ? index : uint(tile.x)) * 32u * 256u + head * 128u + pair;
+    const uint row_stride = gl_NumWorkGroups.z * 128u;
+    const uint src = (COMPACT ? index : uint(tile.x)) * 32u * row_stride + head * 128u + pair;
     const int recent_slot = COMPACT ? tiles[record + 3u] : -1;
     const uint dst = head * p.head_stride + uint(tile.x) * TILE_WORDS;
     vec2 rows[32];
@@ -31,10 +32,10 @@ void main() {
     vec2 signed_max = vec2(0.0);
     for (uint i = 0; i < 32u; ++i) {
         const bool valid = (uint(tile.y) & (1u << i)) != 0u;
-        const uint value = valid ? values[src + i * 256u] : 0u;
+        const uint value = valid ? values[src + i * row_stride] : 0u;
         rows[i] = unpackHalf2x16(value);
         if (recent_slot >= 0 && uint(recent_slot) < p.recent_tiles) {
-            recent[(uint(recent_slot) * 32u + i) * 256u + head * 128u + pair] = value;
+            recent[(uint(recent_slot) * 32u + i) * row_stride + head * 128u + pair] = value;
         }
         const vec2 magnitude = abs(rows[i]);
         if (Q4) {

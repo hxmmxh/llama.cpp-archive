@@ -1,5 +1,6 @@
 #include "ggml-trace.h"
 #include "llama-context.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-vplane.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -492,13 +493,18 @@ llama_context::llama_context(
         const bool token32_swa_supported = (type_k_swa == params.type_k && type_v_swa == params.type_v) ||
             (type_k_swa == GGML_TYPE_F16 && type_v_swa == GGML_TYPE_F16);
         const bool resident_prefixes = cparams.kv_unified && std::getenv("LLAMA_SERVER_RESIDENT_PREFIXES");
-        params.kv_v_token32 = params.kv_v_token32 && model.arch == LLM_ARCH_SPARK2_5 &&
-            hparams.swa_type != LLAMA_SWA_TYPE_NONE && (cparams.n_seq_max == 1 || resident_prefixes) &&
+        const bool token32_spark2 = model.arch == LLM_ARCH_SPARK2_5 && token32_swa_supported &&
+            (cparams.n_seq_max == 1 || resident_prefixes);
+        const bool token32_spark3 = model.arch == LLM_ARCH_SPARK3 && model.type == LLM_TYPE_4B &&
+            cparams.n_seq_max == 1 && !cparams.training && hparams.kv_source_layer >= 0 && params.type_k == GGML_TYPE_Q8_0 &&
+            type_k_swa == GGML_TYPE_F16 && type_v_swa == GGML_TYPE_F16;
+        params.kv_v_token32 = params.kv_v_token32 && (token32_spark2 || token32_spark3) &&
+            hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.ctx_other &&
             cparams.causal_attn && cparams.offload_kqv && cparams.flash_attn &&
             params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED &&
             (params.type_k == GGML_TYPE_Q8_0 || params.type_k == GGML_TYPE_Q4_0) &&
-            params.type_k == params.type_v && token32_swa_supported;
+            params.type_k == params.type_v;
         for (uint32_t il = 0; params.kv_v_token32 && il < hparams.n_layer(); ++il) {
             if (hparams.is_swa(il)) {
                 continue;
@@ -507,7 +513,8 @@ llama_context::llama_context(
             params.kv_v_token32 = std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0 &&
                 std::strstr(ggml_backend_dev_description(dev), "140T") &&
                 hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256 &&
-                hparams.n_head(il) == 8 && hparams.n_head_kv(il) == 2;
+                (token32_spark3 ? ggml_vk_vplane_head_layout(hparams.n_head(il), hparams.n_head_kv(il)) :
+                    (hparams.n_head(il) == 8 && hparams.n_head_kv(il) == 2));
         }
         llama_memory_params params_mem = {
             /*.type_k    =*/ params.type_k,
@@ -1876,7 +1883,7 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, llm_graph_spark3_ced spark3_ced) {
     auto trace_context = ggml_trace_get_context();
     if (ggml_trace_enabled()) { trace_context.graph_id = ggml_trace_next_id(); }
     ggml_trace_context_guard trace_guard(trace_context);
@@ -1903,7 +1910,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype, spark3_ced);
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2296,6 +2303,80 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
+    enum class ced_mode { full, layerwise, tail };
+    static const auto spark3_ced_mode = [] {
+        const char * env = getenv("LLAMA_SPARK3_CED_PREFILL");
+        const std::string mode = env ? env : "layerwise";
+        if (mode == "tail") {
+            return ced_mode::tail;
+        }
+        if (mode == "layerwise" || mode == "1") {
+            return ced_mode::layerwise;
+        }
+        if (mode != "full" && mode != "0") {
+            LLAMA_LOG_WARN("invalid LLAMA_SPARK3_CED_PREFILL mode '%s'; using full prefill\n", mode.c_str());
+        }
+        return ced_mode::full;
+    }();
+
+    const auto ced_lookback = [&]() -> int32_t {
+        if (spark3_ced_mode == ced_mode::full || model.arch != LLM_ARCH_SPARK3 || model.type != LLM_TYPE_4B ||
+            hparams.kv_source_layer < 0 || hparams.swa_type != LLAMA_SWA_TYPE_STANDARD ||
+            !cparams.causal_attn || cparams.embeddings || cparams.embeddings_nextn ||
+            cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            cparams.n_seq_max != 1 || n_outputs_all != 1 || n_tokens_all <= cparams.n_ubatch ||
+            !batch_inp.tokens.back().output ||
+            std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool enabled) {
+                return enabled;
+            })) {
+            return 0;
+        }
+
+        int64_t lookback = 1;
+        for (uint32_t il = hparams.kv_source_layer + 1; il < hparams.n_layer(); ++il) {
+            if (hparams.is_swa(il)) {
+                lookback += hparams.n_swa - 1;
+            } else if (hparams.has_kv(il)) {
+                return 0;
+            }
+        }
+        if (spark3_ced_mode == ced_mode::tail) {
+            if (cparams.n_ubatch < hparams.n_swa) {
+                return 0;
+            }
+            lookback = hparams.n_swa;
+        }
+        if (lookback >= n_tokens_all || hparams.n_swa >= n_tokens_all) {
+            return 0;
+        }
+
+        for (uint32_t i = 0; i < n_tokens_all; ++i) {
+            const auto & token = batch_inp.tokens[i];
+            if (token.id == LLAMA_TOKEN_NULL || token.has_embd || token.has_state ||
+                token.pos[0] != (llama_pos) i || token.seq_ids.size() != 1 || token.seq_ids.count(0) == 0) {
+                return 0;
+            }
+        }
+        const auto * kv = static_cast<const llama_kv_cache_iswa *>(memory.get());
+        if (kv->get_swa()->get_size() >= kv->get_base()->get_size()) {
+            return 0;
+        }
+        for (uint32_t seq = 0; seq < n_seq_max; ++seq) {
+            if (kv->get_base()->seq_pos_max(seq) >= 0 || kv->get_swa()->seq_pos_max(seq) >= 0) {
+                return 0;
+            }
+        }
+        return lookback;
+    }();
+
+    if (ced_lookback > 0) {
+        // Partial late-layer writes leave gaps. Start with finite masked KV rows.
+        synchronize();
+        memory->clear(true);
+        LLAMA_LOG_DEBUG("%s: Spark3 CED %s prefill: %u tokens, lookback %d tokens\n",
+                __func__, spark3_ced_mode == ced_mode::tail ? "tail" : "layerwise", n_tokens_all, ced_lookback);
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty()) {
@@ -2376,6 +2457,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    int64_t ced_tail_start = 0;
+    if (ced_lookback > 0 && spark3_ced_mode == ced_mode::tail) {
+        const int64_t bulk = n_tokens_all - 1;
+        const int64_t last_start = (bulk - 1) / cparams.n_ubatch * cparams.n_ubatch;
+        // A short last block can read the preceding SWA tail.
+        ced_tail_start = (bulk - last_start < ced_lookback) ? std::max<int64_t>(0, last_start - cparams.n_ubatch) : last_start;
+    }
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -2398,7 +2486,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        llm_graph_spark3_ced spark3_ced;
+        if (ced_lookback > 0) {
+            const int64_t rows_after = n_tokens_all - n_tokens_prev - ubatch.n_tokens;
+            if (spark3_ced_mode == ced_mode::tail) {
+                const int32_t bulk_rows = ubatch.n_tokens - (rows_after == 0);
+                spark3_ced.rows_after = rows_after > 0;
+                spark3_ced.tail_skip = n_tokens_prev + bulk_rows <= ced_tail_start && rows_after > 0 ?
+                        ubatch.n_tokens : std::max(0, bulk_rows - ced_lookback);
+            } else {
+                spark3_ced.rows_after = std::min<int64_t>(ced_lookback, rows_after);
+            }
+        }
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, spark3_ced);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2420,7 +2520,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                memory->seq_rm(s, ced_lookback > 0 ? 0 : pos_min[s], -1);
             }
 
             switch (status) {
@@ -2598,6 +2698,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    if (ced_lookback > 0) {
+        // Expose only the SWA suffix for which every layer wrote cache rows.
+        auto * kv = static_cast<llama_kv_cache_iswa *>(memory.get());
+        kv->get_swa()->seq_rm(0, 0, n_tokens_all - hparams.n_swa);
+    }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
@@ -3153,7 +3259,8 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                                 llm_graph_spark3_ced   spark3_ced) const {
     return {
         /*.arch        =*/ model.arch,
         /*.hparams     =*/ model.hparams,
@@ -3173,6 +3280,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.spark3_ced   =*/ spark3_ced,
     };
 }
 
@@ -4531,12 +4639,13 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (model->arch != LLM_ARCH_SPARK2_5 && params.type_k_swa == GGML_TYPE_F16 && params.type_v_swa == GGML_TYPE_F16) {
+    const bool separate_swa_types = model->arch == LLM_ARCH_SPARK2_5 || model->arch == LLM_ARCH_SPARK3;
+    if (!separate_swa_types && params.type_k_swa == GGML_TYPE_F16 && params.type_v_swa == GGML_TYPE_F16) {
         params.type_k_swa = GGML_TYPE_COUNT;
         params.type_v_swa = GGML_TYPE_COUNT;
     }
     const bool override_swa = params.type_k_swa != GGML_TYPE_COUNT || params.type_v_swa != GGML_TYPE_COUNT;
-    if (override_swa && model->arch != LLM_ARCH_SPARK2_5) {
+    if (override_swa && !separate_swa_types) {
         LLAMA_LOG_ERROR("%s: separate SWA cache types currently require Spark\n", __func__);
         return nullptr;
     }

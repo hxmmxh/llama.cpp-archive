@@ -261,8 +261,8 @@ llama_kv_cache::llama_kv_cache(
             if (vplane_enabled && (std::strncmp(dev_name, "Vulkan", 6) != 0 ||
                 !std::strstr(ggml_backend_dev_description(dev), "140T") ||
                 hparams.n_embd_head_k(il) != 256 || hparams.n_embd_head_v(il) != 256 ||
-                hparams.n_head(il) != 8 || hparams.n_head_kv(il) != 2 || n_embd_v_gqa != 512)) {
-                throw std::runtime_error("Token32 requires D256 GQA4 layers offloaded to Vulkan Arc 140T");
+                !ggml_vk_vplane_head_layout(hparams.n_head(il), hparams.n_head_kv(il)))) {
+                throw std::runtime_error("Token32 requires a supported D256 head layout offloaded to Vulkan Arc 140T");
             }
         }
 
@@ -298,7 +298,7 @@ llama_kv_cache::llama_kv_cache(
         if (vplane_enabled) {
             GGML_ASSERT(has_v);
             auto & layer = layers.back();
-            layer.vplane = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, ggml_vk_vplane_tile_bytes(vplane_bits), kv_size / 32, 2);
+            layer.vplane = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, ggml_vk_vplane_tile_bytes(vplane_bits), kv_size / 32, hparams.n_head_kv(il));
             ggml_format_name(layer.vplane, "cache_%sv_token32_l%d", name_tag, il);
         }
         if (has_tail()) {
@@ -836,6 +836,35 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
+// Spark3 applies the sliding window to token order. Multiple image tokens can
+// share one temporal position, so use height and width to recover their order.
+using swa_position = std::array<llama_pos, 3>;
+
+static swa_position token_swa_position(const llama_kv_cells & cells, uint32_t id) {
+    const auto & ext = cells.ext_get(id);
+    return {cells.pos_get(id), ext.y, ext.x};
+}
+
+static std::vector<uint32_t> token_swa_cells(const llama_kv_cells & cells, llama_seq_id seq_id) {
+    const auto & positions = cells.seq_pos_get(seq_id);
+    std::vector<uint32_t> ids;
+    ids.reserve(positions.size());
+    for (const auto & entry : positions) {
+        ids.push_back(entry.second);
+    }
+    const auto by_position = [&](uint32_t a, uint32_t b) {
+        return token_swa_position(cells, a) < token_swa_position(cells, b);
+    };
+    if (!std::is_sorted(ids.begin(), ids.end(), by_position)) {
+        std::stable_sort(ids.begin(), ids.end(), by_position);
+    }
+    return ids;
+}
+
+bool llama_kv_cache::uses_token_swa() const {
+    return model.arch == LLM_ARCH_SPARK3 && hparams.n_pos_per_embd() > 1 && swa_type == LLAMA_SWA_TYPE_STANDARD;
+}
+
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
 
@@ -845,6 +874,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+        std::vector<bool> full_stream;
     };
 
     // remember the old state of the cells so we can restore it in the end
@@ -866,12 +896,17 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            state_t state = { sinfo_new, v_heads, {}, {} };
 
             for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
                 auto & cells = v_cells[sinfo_new.strm[s]];
 
-                state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+                const auto & ids = sinfo_new.idxs[s];
+                const bool full_stream = uses_token_swa() && std::any_of(ids.begin(), ids.end(), [&](uint32_t id) {
+                    return !cells.is_empty(id);
+                });
+                state.full_stream.push_back(full_stream);
+                state.v_cells.push_back(full_stream ? cells : cells.cp(ids));
             }
 
             states.push_back(std::move(state));
@@ -891,7 +926,11 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & cells = v_cells[sinfo.strm[s]];
             auto & head  = v_heads[sinfo.strm[s]];
 
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
+            if (it->full_stream[s]) {
+                cells = std::move(it->v_cells[s]);
+            } else {
+                cells.set(sinfo.idxs[s], it->v_cells[s]);
+            }
             head = it->v_heads_old[s];
         }
     }
@@ -1109,6 +1148,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         const uint32_t n_test = cont ? n_tokens : 1;
         uint32_t checked_tile = UINT32_MAX;
         bool tile_reserved = false;
+        std::unordered_map<llama_seq_id, swa_position> swa_cutoffs;
 
         while (true) {
             if (head_cur + n_test > cells.size()) {
@@ -1147,8 +1187,17 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
-                            can_use = true;
+                        if (uses_token_swa()) {
+                            auto [it, inserted] = swa_cutoffs.try_emplace(seq_id_cell, swa_position{-1, 0, 0});
+                            if (inserted) {
+                                const auto ids = token_swa_cells(cells, seq_id_cell);
+                                if (ids.size() >= n_swa) {
+                                    it->second = token_swa_position(cells, ids[ids.size() - n_swa]);
+                                }
+                            }
+                            can_use = token_swa_position(cells, idx) <= it->second;
+                        } else {
+                            can_use = llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1);
                         }
                     }
                 }
@@ -1216,6 +1265,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         seq_pos_max_rm[s] = -1;
     }
 
+    std::unordered_map<llama_seq_id, swa_position> swa_overwritten;
+
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -1232,7 +1283,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 const llama_seq_id seq_id = cells.seq_get(idx);
                 const llama_pos    pos    = cells.pos_get(idx);
 
-                seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                if (uses_token_swa()) {
+                    const auto position = token_swa_position(cells, idx);
+                    auto [it, inserted] = swa_overwritten.try_emplace(seq_id, position);
+                    if (!inserted) {
+                        it->second = std::max(it->second, position);
+                    }
+                } else {
+                    seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                }
 
                 cells.rm(idx);
             }
@@ -1283,6 +1342,17 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                     __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
 
             seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+        }
+    }
+
+    for (const auto & [seq_id, cutoff] : swa_overwritten) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        const auto ids = token_swa_cells(cells, seq_id);
+        for (uint32_t id : ids) {
+            if (token_swa_position(cells, id) > cutoff) {
+                break;
+            }
+            cells.seq_rm(id, seq_id);
         }
     }
 
@@ -1483,7 +1553,7 @@ ggml_tensor * llama_kv_cache::pack_vplane(
     if (!ggml_backend_dev_supports_op(owner, updated)) {
         throw std::runtime_error("Token32 packing is unavailable on the KV device");
     }
-    return ggml_view_3d(ctx, updated, packed->ne[0], n_kv / 32, 2, updated->nb[1], updated->nb[2], 0);
+    return ggml_view_3d(ctx, updated, packed->ne[0], n_kv / 32, packed->ne[2], updated->nb[1], updated->nb[2], 0);
 }
 
 void llama_kv_cache::commit_vplane(uint32_t n_kv) {
@@ -2078,6 +2148,36 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     }
 }
 
+template<typename T>
+static void set_input_token_swa_mask(const args_set_input_kq_mask & args, T * data, bool causal) {
+    const auto & batch = *args.ubatch;
+    std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_cells;
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        const auto seq_id = batch.seq_id[i][0];
+        const auto & cells = args.v_cells[args.seq_to_stream[seq_id]];
+        auto [entry, inserted] = seq_cells.try_emplace(seq_id);
+        if (inserted) {
+            entry->second = token_swa_cells(cells, seq_id);
+        }
+        const auto & ids = entry->second;
+        const swa_position query = {batch.pos[i], batch.pos[i + batch.n_tokens], batch.pos[i + 2 * batch.n_tokens]};
+        const auto past_end = std::upper_bound(ids.begin(), ids.end(), query, [&](const swa_position & a, uint32_t b) {
+            return a < token_swa_position(cells, b);
+        });
+        const auto past_count = size_t(past_end - ids.begin());
+        const auto start = past_count > args.n_swa ? past_end - args.n_swa : ids.begin();
+        const auto end = causal ? past_end : ids.end();
+
+        auto * row = data + i * args.n_kv;
+        std::fill(row, row + args.n_kv, llama_cast<T>(-INFINITY));
+        for (auto it = start; it != end; ++it) {
+            if (*it < args.n_kv) {
+                row[*it] = llama_cast<T>(0.0f);
+            }
+        }
+    }
+}
+
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     const uint32_t n_tokens = ubatch->n_tokens;
 
@@ -2111,7 +2211,13 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_tps            =*/ n_tps,
     };
 
-    if (dst->type == GGML_TYPE_F16) {
+    if (uses_token_swa()) {
+        if (dst->type == GGML_TYPE_F16) {
+            set_input_token_swa_mask(args, static_cast<ggml_fp16_t *>(dst->data), causal_attn);
+        } else {
+            set_input_token_swa_mask(args, static_cast<float *>(dst->data), causal_attn);
+        }
+    } else if (dst->type == GGML_TYPE_F16) {
         set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
     } else {
         set_input_kq_mask_impl<float>(args, (float *) dst->data, causal_attn);
@@ -2419,6 +2525,16 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         const auto & cells = v_cells[s];
 
+        std::vector<bool> token_swa_keep;
+        if (uses_token_swa() && seq_id != -1) {
+            const auto ids = token_swa_cells(cells, seq_id);
+            token_swa_keep.resize(cells.size());
+            const size_t start = ids.size() > n_swa ? ids.size() - n_swa : 0;
+            for (size_t i = start; i < ids.size(); ++i) {
+                token_swa_keep[ids[i]] = true;
+            }
+        }
+
         // Count the number of cells with the specified seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
         uint32_t cell_range_begin = cells.size();
@@ -2430,7 +2546,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
 
             // check the cell is not SWA-masked
-            if (add_cell && seq_id != -1) {
+            if (!token_swa_keep.empty()) {
+                add_cell = token_swa_keep[i];
+            } else if (add_cell && seq_id != -1) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
@@ -2603,10 +2721,9 @@ static size_t vplane_code_offset(uint32_t lane, uint32_t channel, int bits) {
     return 512 + quad * 32 + (time / 4) * 16 + (channel % 4) * 4 + time % 4;
 }
 
-static uint32_t vplane_state_version(int bits) {
-    return bits == 4 ? 0x56503401 : 0x56503801;
+static uint32_t vplane_state_version(int bits, uint32_t n_head_kv) {
+    return (bits == 4 ? 0x56503400 : 0x56503800) | (n_head_kv == 2 ? 1 : 2);
 }
-static constexpr size_t vplane_raw_tile_bytes = 32 * 512 * sizeof(ggml_fp16_t);
 
 static ggml_fp16_t vplane_dequant_lane(const uint8_t * bytes, uint32_t lane, uint32_t channel, int bits) {
     ggml_fp16_t scale;
@@ -2625,7 +2742,9 @@ static ggml_fp16_t vplane_dequant_lane(const uint8_t * bytes, uint32_t lane, uin
 
 void llama_kv_cache::state_write_vplane(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const int32_t type = GGML_TYPE_I8;
-    const uint32_t version = vplane_state_version(vplane_bits);
+    const uint32_t n_head_kv = layers.front().vplane->ne[2];
+    const uint32_t version = vplane_state_version(vplane_bits, n_head_kv);
+    const size_t raw_tile_bytes = 32 * ggml_row_size(GGML_TYPE_F16, layers.front().v->ne[0]);
     const size_t tile_bytes = ggml_vk_vplane_tile_bytes(vplane_bits);
     io.write(&type, sizeof(type));
     io.write(&version, sizeof(version));
@@ -2657,20 +2776,20 @@ void llama_kv_cache::state_write_vplane(llama_io_write_i & io, const cell_ranges
     }
 
     if (io.is_counting()) {
-        io.write(nullptr, layers.size() * (2 * tiles.size() * tile_bytes + raw.size() * vplane_raw_tile_bytes));
+        io.write(nullptr, layers.size() * (n_head_kv * tiles.size() * tile_bytes + raw.size() * raw_tile_bytes));
         return;
     }
 
-    // Read both heads in one transfer, bounded by the first and last live tiles.
+    // Read all heads in one transfer, bounded by the first and last live tiles.
     const size_t first_tile = tiles.front();
     const size_t head_bytes = (tiles.back() - first_tile + 1) * tile_bytes;
-    std::vector<uint8_t> packed(2 * head_bytes);
+    std::vector<uint8_t> packed(n_head_kv * head_bytes);
     for (const auto & layer : layers) {
         ggml_backend_tensor_get_2d(layer.vplane, packed.data(), first_tile * tile_bytes, head_bytes,
-                                  2, layer.vplane->nb[2], head_bytes);
+                                  n_head_kv, layer.vplane->nb[2], head_bytes);
         for (uint32_t tile : tiles) {
             const size_t offset = (tile - first_tile) * tile_bytes;
-            for (uint32_t h = 0; h < 2; ++h) {
+            for (uint32_t h = 0; h < n_head_kv; ++h) {
                 io.write(packed.data() + h * head_bytes + offset, tile_bytes);
             }
         }
@@ -2678,7 +2797,7 @@ void llama_kv_cache::state_write_vplane(llama_io_write_i & io, const cell_ranges
             std::vector<uint8_t> recent(ggml_nbytes(layer.v));
             ggml_backend_tensor_get(layer.v, recent.data(), 0, recent.size());
             for (const auto & item : raw) {
-                io.write(recent.data() + item.slot * vplane_raw_tile_bytes, vplane_raw_tile_bytes);
+                io.write(recent.data() + item.slot * raw_tile_bytes, raw_tile_bytes);
             }
         }
     }
@@ -2688,6 +2807,8 @@ void llama_kv_cache::state_set_vplane_rows(
         const kv_layer & layer, const std::vector<int32_t> & source_rows,
         const std::vector<ggml_fp16_t> & values, const std::vector<vplane_recent_tile> & recent) const {
     const auto quantize = ggml_get_type_traits(type_v())->from_float_ref;
+    const size_t row_width = layer.v->ne[0];
+    const uint32_t n_head_kv = layer.vplane->ne[2];
     const size_t tile_bytes = ggml_vk_vplane_tile_bytes(vplane_bits);
     std::vector<uint8_t> packed(ggml_nbytes(layer.vplane), 0);
     std::vector<ggml_fp16_t> raw(ggml_nelements(layer.v), 0);
@@ -2700,19 +2821,19 @@ void llama_kv_cache::state_set_vplane_rows(
         if (slot >= 0) {
             for (uint32_t lane = 0; lane < 32; ++lane) {
                 if (rows[lane] >= 0) {
-                    std::copy_n(values.data() + size_t(rows[lane]) * 512, 512,
-                                raw.data() + (slot * 32 + lane) * 512);
+                    std::copy_n(values.data() + size_t(rows[lane]) * row_width, row_width,
+                                raw.data() + (slot * 32 + lane) * row_width);
                 }
             }
         }
-        for (uint32_t h = 0; h < 2; ++h) {
+        for (uint32_t h = 0; h < n_head_kv; ++h) {
             auto * bytes = packed.data() + h * layer.vplane->nb[2] + tile * tile_bytes;
             for (uint32_t d = 0; d < 256; ++d) {
                 float lanes[32];
                 uint8_t quant[34];
                 for (uint32_t lane = 0; lane < 32; ++lane) {
                     lanes[lane] = rows[lane] < 0 ? 0.0f :
-                        ggml_fp16_to_fp32(values[size_t(rows[lane]) * 512 + h * 256 + d]);
+                        ggml_fp16_to_fp32(values[size_t(rows[lane]) * row_width + h * 256 + d]);
                 }
                 quantize(lanes, quant, 32);
                 std::memcpy(bytes + 2 * d, quant, 2);
@@ -2734,6 +2855,8 @@ void llama_kv_cache::state_set_vplane_rows(
 
 bool llama_kv_cache::state_read_vplane(llama_io_read_i & io, const slot_info & sinfo) {
     constexpr uint32_t max_rows = GGML_VK_VPLANE_MAX_KV;
+    const size_t row_width = layers.front().v->ne[0];
+    const uint32_t n_head_kv = layers.front().vplane->ne[2];
     const size_t tile_bytes = ggml_vk_vplane_tile_bytes(vplane_bits);
     const size_t capacity = v_cells[0].size();
     const auto & dst_rows = sinfo.idxs[0];
@@ -2761,14 +2884,14 @@ bool llama_kv_cache::state_read_vplane(llama_io_read_i & io, const slot_info & s
     io.read(&type, sizeof(type));
     vplane_dirty.clear();
     if (type == GGML_TYPE_F16) {
-        std::vector<ggml_fp16_t> values(dst_rows.size() * 512);
+        std::vector<ggml_fp16_t> values(dst_rows.size() * row_width);
         for (size_t i = 0; i < layers.size(); ++i) {
             uint64_t row_bytes;
             if (i != 0) {
                 io.read(&type, sizeof(type));
             }
             io.read(&row_bytes, sizeof(row_bytes));
-            if (type != GGML_TYPE_F16 || row_bytes != 512 * sizeof(ggml_fp16_t)) {
+            if (type != GGML_TYPE_F16 || row_bytes != row_width * sizeof(ggml_fp16_t)) {
                 return false;
             }
             io.read(values.data(), values.size() * sizeof(ggml_fp16_t));
@@ -2777,7 +2900,7 @@ bool llama_kv_cache::state_read_vplane(llama_io_read_i & io, const slot_info & s
     } else if (type == GGML_TYPE_I8) {
         uint32_t version;
         io.read(&version, sizeof(version));
-        if (version != vplane_state_version(vplane_bits)) {
+        if (version != vplane_state_version(vplane_bits, n_head_kv)) {
             return false;
         }
         std::vector<uint32_t> src_rows(dst_rows.size());
@@ -2842,11 +2965,11 @@ bool llama_kv_cache::state_read_vplane(llama_io_read_i & io, const slot_info & s
             }
         }
 
-        std::vector<uint8_t> packed(2 * tiles.size() * tile_bytes);
-        std::vector<ggml_fp16_t> raw(size_t(raw_count) * 32 * 512);
+        std::vector<uint8_t> packed(n_head_kv * tiles.size() * tile_bytes);
+        std::vector<ggml_fp16_t> raw(size_t(raw_count) * 32 * row_width);
         std::vector<ggml_fp16_t> values;
         if (!same_groups) {
-            values.resize(dst_rows.size() * 512);
+            values.resize(dst_rows.size() * row_width);
         }
         for (const auto & layer : layers) {
             io.read(packed.data(), packed.size());
@@ -2856,9 +2979,9 @@ bool llama_kv_cache::state_read_vplane(llama_io_read_i & io, const slot_info & s
             if (same_groups) {
                 std::vector<uint8_t> mapped(ggml_nbytes(layer.vplane), 0);
                 for (size_t i = 0; i < tiles.size(); ++i) {
-                    for (uint32_t h = 0; h < 2; ++h) {
+                    for (uint32_t h = 0; h < n_head_kv; ++h) {
                         std::memcpy(mapped.data() + h * layer.vplane->nb[2] + remap[i] * tile_bytes,
-                                    packed.data() + (2 * i + h) * tile_bytes, tile_bytes);
+                                    packed.data() + (n_head_kv * i + h) * tile_bytes, tile_bytes);
                     }
                 }
                 ggml_backend_tensor_set(layer.vplane, mapped.data(), 0, mapped.size());
@@ -2869,13 +2992,13 @@ bool llama_kv_cache::state_read_vplane(llama_io_read_i & io, const slot_info & s
                 for (size_t i = 0; i < src_rows.size(); ++i) {
                     const uint32_t lane = src_rows[i] % 32;
                     const int32_t tile = ordinal[src_rows[i] / 32];
-                    auto * out = values.data() + i * 512;
+                    auto * out = values.data() + i * row_width;
                     if (raw_slot[tile] >= 0) {
-                        std::copy_n(raw.data() + (32 * raw_slot[tile] + lane) * 512, 512, out);
+                        std::copy_n(raw.data() + (32 * raw_slot[tile] + lane) * row_width, row_width, out);
                         continue;
                     }
-                    for (uint32_t h = 0; h < 2; ++h) {
-                        const auto * bytes = packed.data() + (2 * tile + h) * tile_bytes;
+                    for (uint32_t h = 0; h < n_head_kv; ++h) {
+                        const auto * bytes = packed.data() + (n_head_kv * tile + h) * tile_bytes;
                         for (uint32_t d = 0; d < 256; ++d) {
                             out[h * 256 + d] = vplane_dequant_lane(bytes, lane, d, vplane_bits);
                         }
@@ -3631,6 +3754,37 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_kq_mask(dst, ubatch, causal_attn);
+}
+
+void llama_kv_cache_context::set_input_kq_mask_tail(
+        ggml_tensor * dst, const llama_ubatch * ubatch, int64_t p_min, uint32_t bulk_rows) const {
+    kv->set_input_kq_mask(dst, ubatch, true);
+    if (p_min <= 0) {
+        return;
+    }
+
+    GGML_ASSERT(ubatch->n_seqs_unq == 1 && dst->ne[3] == 1 && bulk_rows <= dst->ne[1]);
+    const auto seq = ubatch->seq_id_unq[0];
+    const auto & positions = kv->get_cells(seq).seq_pos_get(seq);
+    const auto mask_prefix = [&](auto * mask) {
+        using T = std::remove_pointer_t<decltype(mask)>;
+        for (const auto & [pos, col] : positions) {
+            if (pos >= p_min) {
+                break;
+            }
+            if (col < dst->ne[0]) {
+                // The final prompt token sees the regular SWA window.
+                for (uint32_t row = 0; row < bulk_rows; ++row) {
+                    mask[row * dst->ne[0] + col] = llama_cast<T>(-INFINITY);
+                }
+            }
+        }
+    };
+    if (dst->type == GGML_TYPE_F16) {
+        mask_prefix(static_cast<ggml_fp16_t *>(dst->data));
+    } else {
+        mask_prefix(static_cast<float *>(dst->data));
+    }
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
