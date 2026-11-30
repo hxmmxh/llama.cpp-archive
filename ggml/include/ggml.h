@@ -604,6 +604,7 @@ extern "C" {
         GGML_OP_FLASH_ATTN_EXT_TAIL,
         GGML_OP_VPLANE_PACK_V8,
         GGML_OP_VPLANE_GATHER_V8,
+        GGML_OP_FLASH_ATTN_QSA,
 
         GGML_OP_COUNT,
     };
@@ -2514,6 +2515,13 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
+
+    // Stream-local block slots [ratio, blocks], tail slots [ratio-1, queries], picks [k, queries].
+    // Optional scores [blocks, queries] filter invisible picks. Negative indices are padding.
+    GGML_API struct ggml_tensor * ggml_flash_attn_qsa(
+        struct ggml_context * ctx, struct ggml_tensor * q, struct ggml_tensor * k, struct ggml_tensor * v,
+        struct ggml_tensor * picks, struct ggml_tensor * scores, struct ggml_tensor * blocks,
+        struct ggml_tensor * tail, float scale);
 
     // Requires an F16 mask, slots is I32 [n_kv, n_query, n_batch]. Negative or invalid slots use the quantized body.
     // Valid slots replace the corresponding body row with an F16 row from k_tail/v_tail.

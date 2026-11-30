@@ -344,6 +344,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+if (GGML_VULKAN)
+    llama_build_and_test(test-vulkan-qsa.cpp LABEL "main behavior backend" LINK ggml)
+    set_tests_properties(test-vulkan-qsa PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 llama_build(test-backend-ops.cpp LINK ggml)
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)

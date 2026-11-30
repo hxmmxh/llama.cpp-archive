@@ -2892,6 +2892,7 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_FLASH_ATTN_EXT_TAIL:
         case GGML_OP_VPLANE_PACK_V8:
         case GGML_OP_VPLANE_GATHER_V8:
+        case GGML_OP_FLASH_ATTN_QSA:
             return false;
         default:
             return true;

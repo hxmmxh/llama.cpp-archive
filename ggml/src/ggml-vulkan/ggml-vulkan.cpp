@@ -3787,6 +3787,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 {1, 1, 1}, {type, type}, 1, true);
         }
     }
+    // The QSA shader reduces each workgroup in one 32-lane subgroup.
+    if (device->subgroup_arithmetic && device->subgroup_size == 32) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            ggml_vk_create_pipeline(device, device->pipeline_flash_attn_qsa_f16[i], i ? "fa_qsa_f16_gqa4" : "fa_qsa_f16",
+                fa_qsa_f16_len, fa_qsa_f16_data, "main", 8, sizeof(vk_op_flash_attn_qsa_push_constants),
+                {1, 1, 1}, {i ? 4u : 1u}, 1, true, true, 32);
+        }
+    }
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->properties.deviceID == 0x7d51 &&
+        device->driver_id == vk::DriverId::eIntelProprietaryWindows && device->subgroup_basic &&
+        device->subgroup_size_control && device->subgroup_require_full_support &&
+        device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
+        ggml_vk_create_pipeline(device, device->pipeline_flash_attn_qsa_arc, "fa_qsa_arc",
+            fa_qsa_arc_len, fa_qsa_arc_data, "main", 8, sizeof(vk_op_flash_attn_qsa_push_constants),
+            {1, 1, 1}, {}, 1, true, true, 16);
+    }
+    ggml_vk_create_pipeline(device, device->pipeline_flash_attn_qsa, "fa_qsa", fa_qsa_len, fa_qsa_data, "main",
+        8, sizeof(vk_op_flash_attn_qsa_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
 
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
@@ -8869,6 +8887,105 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     VK_LOG_DEBUG("ggml_vk_flash_attn_coopmat_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", f32acc=" << f32acc << ", total_size=" << total_size << ", supported=" << supported);
 
     return supported;
+}
+
+static bool ggml_vk_qsa_supported(const vk_device & device, const ggml_tensor * op) {
+    const auto * q = op->src[0];
+    const auto * k = op->src[1];
+    const auto * v = op->src[2];
+    auto cache_type = [](ggml_type type) {
+        return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32 ||
+               type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+               type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL;
+    };
+    const auto & limits = device->properties.limits;
+    if (!cache_type(k->type) || !cache_type(v->type) || q->nb[0] != 4 ||
+        k->nb[0] != ggml_type_size(k->type) || (ggml_is_quantized(v->type) && v->nb[0] != ggml_type_size(v->type)) ||
+        q->ne[1]*q->ne[3] > limits.maxComputeWorkGroupCount[2] ||
+        q->ne[2]*CEIL_DIV(v->ne[0], 512) > limits.maxComputeWorkGroupCount[1]) {
+        return false;
+    }
+    for (int i = 0; i < 8; ++i) {
+        const auto * t = i == 7 ? op : op->src[i];
+        if (!t) { continue; }
+        if (ggml_nbytes(t) > limits.maxStorageBufferRange || ggml_nbytes(t) > UINT32_MAX ||
+            (i >= 3 && !ggml_is_contiguous(t))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_vk_flash_attn_qsa(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * v = dst->src[2];
+    vk_op_flash_attn_qsa_push_constants pc{};
+    vk_subbuffer buffers[8];
+    for (int i = 0; i < 8; ++i) {
+        const auto * t = i == 7 ? dst : dst->src[i];
+        if (!t) { pc.off[i] = UINT32_MAX; buffers[i] = buffers[0]; continue; }
+        pc.off[i] = get_misalign_bytes(ctx, t);
+        buffers[i] = ggml_vk_tensor_subbuffer(ctx, t, true);
+    }
+    pc.qs = q->nb[1]; pc.qh = q->nb[2]; pc.qb = q->nb[3];
+    pc.ks = k->nb[1]; pc.kh = k->nb[2]; pc.kb = k->nb[3]; pc.kd = k->nb[0];
+    pc.vs = v->nb[1]; pc.vh = v->nb[2]; pc.vb = v->nb[3]; pc.vd = v->nb[0];
+    pc.np = dst->src[3]->ne[0];
+    pc.nb = dst->src[5]->ne[1];
+    pc.ratio = dst->src[5]->ne[0];
+    pc.nq = q->ne[1]; pc.nh = q->ne[2]; pc.nkh = k->ne[2];
+    pc.dk = q->ne[0]; pc.dv = v->ne[0]; pc.nk = k->ne[1];
+    pc.kt = k->type; pc.vt = v->type;
+    pc.scale = ggml_get_op_params_f32(dst, 0);
+    const uint32_t rows = pc.nq * q->ne[3];
+    const uint32_t tiles = CEIL_DIV((pc.np + 1)*pc.ratio - 1, 32u);
+    const uint64_t partial_bytes = uint64_t(rows)*pc.nh*(pc.dv + 2)*sizeof(float);
+    const bool vector_f16 = ctx->device->pipeline_flash_attn_qsa_f16[0] &&
+        pc.kt == GGML_TYPE_F16 && pc.vt == GGML_TYPE_F16 && pc.vd == 2 && pc.dk == pc.dv &&
+        pc.dk <= 256 && pc.dk % 4 == 0 && ((pc.qs | pc.qh | pc.qb | pc.off[0]) % 16 == 0) &&
+        ((pc.ks | pc.kh | pc.kb | pc.vs | pc.vh | pc.vb | pc.off[1] | pc.off[2]) % 8 == 0);
+    const uint32_t parallelism = (vector_f16 ? 32u : 2u) * std::max(16u, ctx->device->shader_core_count);
+    const bool arc_tile = vector_f16 && ctx->device->pipeline_flash_attn_qsa_arc && pc.dk == 256 &&
+        (pc.nh / pc.nkh) % 16 == 0;
+    const uint32_t group_heads = arc_tile ? 16 : (vector_f16 && (pc.nh / pc.nkh) % 4 == 0 ? 4 : 1);
+    const uint32_t groups_y = pc.nh / group_heads * CEIL_DIV(pc.dv, 512u);
+    const uint32_t target = std::max(CEIL_DIV(parallelism, rows*groups_y), vector_f16 ? CEIL_DIV(tiles, 8u) : 1u);
+    const auto & limits = ctx->device->properties.limits;
+    uint32_t max_splits = limits.maxStorageBufferRange / partial_bytes;
+    if (arc_tile) {
+        // The shader partitions 16-slot tiles with a 32-bit split * tile_count product.
+        const uint32_t tile_count = CEIL_DIV((pc.np + 1)*pc.ratio - 1, 16u);
+        max_splits = std::min({max_splits, limits.maxComputeWorkGroupCount[0], UINT32_MAX / std::max(1u, tile_count)});
+    }
+    pc.splits = std::max(1u, std::min({tiles, target, max_splits}));
+    vk_subbuffer out = buffers[7];
+    if (pc.splits > 1) {
+        const size_t bytes = partial_bytes*pc.splits;
+        if (ctx->prealloc_size_split_k < bytes) {
+            ctx->prealloc_size_split_k = bytes;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_split_k_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        out = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+        pc.off[7] = 0;
+    }
+    auto & pipeline = arc_tile ? ctx->device->pipeline_flash_attn_qsa_arc :
+        vector_f16 ? ctx->device->pipeline_flash_attn_qsa_f16[group_heads == 4] : ctx->device->pipeline_flash_attn_qsa;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], buffers[5], buffers[6], out},
+        pc, {pc.splits, groups_y, rows});
+    if (pc.splits > 1) {
+        auto reduce = ctx->device->pipeline_flash_attn_split_k_reduce;
+        const vk_op_flash_attn_split_k_reduce_push_constants rpc = {pc.dv, pc.nh, pc.nq, uint32_t(q->ne[3]), pc.splits, 0};
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_pipeline_request_descriptor_sets(ctx, reduce, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, reduce, {out, buffers[0], buffers[7]}, rpc, {pc.nh, pc.dv, rows});
+        ctx->prealloc_split_k_need_sync = true;
+    }
 }
 
 static int ggml_vk_fa_tail_type(ggml_type type) {
@@ -13971,6 +14088,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_FLASH_ATTN_QSA:
+        ggml_vk_flash_attn_qsa(ctx, compute_ctx, node);
+        break;
+
     case GGML_OP_FLASH_ATTN_EXT_TAIL:
         ggml_vk_flash_attn_ext_tail(ctx, compute_ctx, node);
         break;
@@ -17040,6 +17161,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 return true;
             }
+        case GGML_OP_FLASH_ATTN_QSA:
+            return ggml_vk_qsa_supported(device, op);
         case GGML_OP_FLASH_ATTN_EXT_TAIL:
             return ggml_vk_fa_tail_supported(device, op);
         case GGML_OP_FLASH_ATTN_EXT:

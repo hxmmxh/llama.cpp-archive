@@ -1111,9 +1111,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FLASH_ATTN_EXT_TAIL",
     "VPLANE_PACK_V8",
     "VPLANE_GATHER_V8",
+    "FLASH_ATTN_QSA",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1230,9 +1231,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "flash_attn_ext_tail(q,k,v,kt,vt,slots)",
     "vplane_pack_v8(v,blocks)",
     "vplane_gather_v8(v,blocks)",
+    "flash_attn_qsa(q,k,v,picks,scores,blocks,tail)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5599,6 +5601,27 @@ struct ggml_tensor * ggml_flash_attn_ext(
     return result;
 }
 
+
+struct ggml_tensor * ggml_flash_attn_qsa(
+        struct ggml_context * ctx, struct ggml_tensor * q, struct ggml_tensor * k, struct ggml_tensor * v,
+        struct ggml_tensor * picks, struct ggml_tensor * scores, struct ggml_tensor * blocks,
+        struct ggml_tensor * tail, float scale) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] == k->ne[0] && k->ne[1] == v->ne[1]);
+    GGML_ASSERT(q->ne[2] % k->ne[2] == 0 && k->ne[2] == v->ne[2]);
+    GGML_ASSERT(q->ne[3] == k->ne[3] && k->ne[3] == v->ne[3]);
+    const int64_t rows = q->ne[1] * q->ne[3];
+    GGML_ASSERT(picks->type == GGML_TYPE_I32 && (!scores || scores->type == GGML_TYPE_F32) &&
+                blocks->type == GGML_TYPE_I32 && tail->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_matrix(picks) && (!scores || ggml_is_matrix(scores)) && ggml_is_matrix(blocks) && ggml_is_matrix(tail));
+    GGML_ASSERT(picks->ne[1] == rows && (!scores || scores->ne[1] == rows) && tail->ne[1] == rows);
+    GGML_ASSERT(picks->ne[0] <= blocks->ne[1] && (!scores || blocks->ne[1] == scores->ne[0]) && tail->ne[0] + 1 == blocks->ne[0]);
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, v->ne[0], q->ne[2], q->ne[1], q->ne[3]);
+    result->op = GGML_OP_FLASH_ATTN_QSA;
+    struct ggml_tensor * src[] = { q, k, v, picks, scores, blocks, tail };
+    memcpy(result->src, src, sizeof(src));
+    ggml_set_op_params(result, &scale, sizeof(scale));
+    return result;
+}
 
 struct ggml_tensor * ggml_flash_attn_ext_tail(
         struct ggml_context * ctx,

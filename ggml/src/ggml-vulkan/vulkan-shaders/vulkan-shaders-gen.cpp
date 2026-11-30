@@ -973,6 +973,9 @@ void process_shaders() {
     string_to_spv("acc_f32", "acc.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
 
     string_to_spv("split_k_reduce", "mul_mat_split_k_reduce.comp", {});
+    string_to_spv("fa_qsa_f16", "flash_attn_qsa_f16.comp", {});
+    string_to_spv("fa_qsa_arc", "flash_attn_qsa_arc.comp", {});
+    string_to_spv("fa_qsa", "flash_attn_qsa.comp", {});
     string_to_spv("fa_ext_tail", "flash_attn_ext_tail.comp", {});
     string_to_spv("fa_vplane_tail", "flash_attn_ext_tail.comp", {{"PACKED_V", "1"}});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});

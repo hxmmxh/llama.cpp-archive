@@ -1,0 +1,85 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer K { f16vec4 k[]; };
+layout(binding = 2) readonly buffer V { f16vec4 v[]; };
+#include "flash_attn_qsa_common.glsl"
+
+// Each lane owns one query head. Subgroups share 16 slot scores, then accumulate separate V channels.
+shared vec4 queries[64][16];
+shared float scores_tile[16][16];
+shared int slots[16];
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint first_head = gl_WorkGroupID.y*16;
+    uint load_head = first_head + sg;
+    uint row = gl_WorkGroupID.z;
+    uint stream = row / p.nq;
+    uint kv_head = first_head / (p.nh / p.nkh);
+    uint qb = (p.off[0] + stream*p.qb + (row%p.nq)*p.qs + load_head*p.qh)/16;
+    uint kb = (p.off[1] + stream*p.kb + kv_head*p.kh)/8;
+    uint vb = (p.off[2] + stream*p.vb + kv_head*p.vh)/8;
+    uint count = (p.np + 1)*p.ratio - 1;
+    uint tiles = (count + 15)/16;
+    uint split = gl_WorkGroupID.x;
+    uint begin = split*tiles/p.splits;
+    uint end = (split+1)*tiles/p.splits;
+    float maximum = -3.402823466e+38;
+    float denom = 0;
+    vec4 acc[4] = { vec4(0), vec4(0), vec4(0), vec4(0) };
+    for (uint c = 0; c < 4; ++c) {
+        uint d = c*16 + lane;
+        vec4 x = q[qb+d];
+        queries[d][sg] = x;
+    }
+    for (uint tile = begin; tile < end; ++tile) {
+        if (sg == 0) slots[lane] = selected_slot(row, tile*16 + lane);
+        barrier();
+        int slot = slots[sg];
+        vec4 sum = vec4(0);
+        if (uint(slot) < p.nk) {
+            uint base = kb + uint(slot)*(p.ks/8);
+            [[unroll]] for (uint d = 0; d < 64; ++d) {
+                vec4 x = vec4(k[base+d]);
+                vec4 y = queries[d][lane];
+                sum += x*y;
+            }
+        }
+        scores_tile[sg][lane] = uint(slot) < p.nk ? dot(sum, vec4(1))*p.scale : -3.402823466e+38;
+        barrier();
+        float next = maximum;
+        [[unroll]] for (uint t = 0; t < 16; ++t) next = max(next, scores_tile[t][lane]);
+        float rescale = exp(maximum-next);
+        maximum = next;
+        denom *= rescale;
+        [[unroll]] for (uint c = 0; c < 4; ++c) acc[c] *= rescale;
+        [[unroll]] for (uint t = 0; t < 16; ++t) {
+            int slot = slots[t];
+            if (uint(slot) < p.nk) {
+                float w = exp(scores_tile[t][lane]-next);
+                denom += w;
+                uint base = vb + uint(slot)*(p.vs/8) + sg*4;
+                [[unroll]] for (uint c = 0; c < 4; ++c) acc[c] += w*vec4(v[base+c]);
+            }
+        }
+        barrier();
+    }
+    uint out_head = first_head + lane;
+    uint outrow = out_head + p.nh*(split+p.splits*row);
+    uint base = p.off[7]/4 + outrow*256 + sg*16;
+    float norm = p.splits == 1 && denom > 0 ? 1/denom : 1;
+    for (uint c = 0; c < 4; ++c) {
+        for (uint i = 0; i < 4; ++i) dst[base+c*4+i] = acc[c][i]*norm;
+    }
+    if (p.splits > 1 && sg == 0) {
+        uint lm = gl_NumWorkGroups.z*p.nh*256*p.splits + 2*p.nh*(split+p.splits*row) + out_head;
+        dst[lm] = denom;
+        dst[lm+p.nh] = maximum;
+    }
+}

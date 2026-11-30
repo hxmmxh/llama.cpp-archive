@@ -1,0 +1,113 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#include "ggml_type_ids.glsl"
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { uint16_t k[]; };
+layout(binding = 2) readonly buffer V { uint16_t v[]; };
+#include "flash_attn_qsa_common.glsl"
+
+const uint TILE = 32;
+const float NEG_INF = uintBitsToFloat(0xff800000u);
+shared int slots[TILE];
+shared float partial[128], weights[TILE], maximum, denom, rescale;
+
+// Read a cache element from an aligned halfword view. Strides and base are in bytes.
+float cache_value(bool key, uint type, uint base, uint d, uint stride) {
+    if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32) {
+        uint i = (base + d * stride) >> 1;
+        uint lo = key ? uint(k[i]) : uint(v[i]);
+        if (type == GGML_TYPE_F16) return unpackHalf2x16(lo).x;
+        if (type == GGML_TYPE_BF16) return uintBitsToFloat(lo << 16);
+        uint hi = key ? uint(k[i + 1]) : uint(v[i + 1]);
+        return uintBitsToFloat(lo | (hi << 16));
+    }
+    uint block = (base + (d / 32) * stride) >> 1;
+    uint c = d % 32;
+    float scale = unpackHalf2x16(key ? uint(k[block]) : uint(v[block])).x;
+    if (type == GGML_TYPE_Q8_0) {
+        uint i = block + 1 + c / 2;
+        uint word = key ? uint(k[i]) : uint(v[i]);
+        return scale * float(bitfieldExtract(int(word << (24 - 8 * (c % 2))), 24, 8));
+    }
+    bool q5 = type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1;
+    bool affine = type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1;
+    uint header = block + 1 + uint(affine);
+    uint i = header + (q5 ? 2 : 0) + (c % 16) / 2;
+    uint word = key ? uint(k[i]) : uint(v[i]);
+    int code = int((word >> (8 * (c % 2) + 4 * (c / 16))) & 15u);
+    if (q5) {
+        i = header + c / 16;
+        code += int(((key ? uint(k[i]) : uint(v[i])) >> (c % 16)) & 1u) * 16;
+    }
+    if (type == GGML_TYPE_IQ4_NL) {
+        const int levels[16] = int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+        return scale * levels[code];
+    }
+    if (affine) {
+        return scale * code + unpackHalf2x16(key ? uint(k[block+1]) : uint(v[block+1])).x;
+    }
+    return scale * (code - (q5 ? 16 : 8));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.z, head = gl_WorkGroupID.y % p.nh, split = gl_WorkGroupID.x;
+    uint channel = lane + (gl_WorkGroupID.y / p.nh) * 512;
+    uint stream = row / p.nq, kv_head = head / (p.nh/p.nkh);
+    uint qbase = (p.off[0] + stream*p.qb + (row%p.nq)*p.qs + head*p.qh)/4;
+    uint kbase = p.off[1] + stream*p.kb + kv_head*p.kh;
+    uint vbase = p.off[2] + stream*p.vb + kv_head*p.vh;
+    uint count = p.np*p.ratio + p.ratio-1;
+    if (lane == 0) { maximum = NEG_INF; denom = 0; }
+    vec4 acc = vec4(0);
+    for (uint start = split*TILE; start < count; start += p.splits*TILE) {
+        if (lane < TILE) slots[lane] = selected_slot(row, start + lane);
+        barrier();
+        int slot = slots[lane/4];
+        float dot_product = 0;
+        if (uint(slot) < p.nk) {
+            for (uint d = lane%4; d < p.dk; d += 4) {
+                dot_product += q[qbase+d] * cache_value(true, p.kt, kbase + uint(slot)*p.ks, d, p.kd);
+            }
+        }
+        partial[lane] = dot_product;
+        barrier();
+        if (lane < TILE) {
+            uint i = lane*4;
+            weights[lane] = uint(slots[lane]) < p.nk ?
+                (partial[i]+partial[i+1]+partial[i+2]+partial[i+3])*p.scale : NEG_INF;
+        }
+        barrier();
+        if (lane == 0) {
+            float m = maximum;
+            for (uint i=0; i<TILE; ++i) m = max(m, weights[i]);
+            rescale = denom > 0 ? exp(maximum-m) : 0;
+            denom *= rescale;
+            for (uint i=0; i<TILE; ++i) {
+                weights[i] = weights[i] == NEG_INF ? 0 : exp(weights[i]-m);
+                denom += weights[i];
+            }
+            maximum = m;
+        }
+        barrier();
+        acc *= rescale;
+        for (uint i=0; i<TILE; ++i) {
+            if (weights[i] == 0) continue;
+            for (uint s=0; s<4 && channel+s*128 < p.dv; ++s) {
+                acc[s] += weights[i]*cache_value(false, p.vt, vbase+uint(slots[i])*p.vs, channel+s*128, p.vd);
+            }
+        }
+        barrier();
+    }
+    uint outrow = head + p.nh*(split+p.splits*row);
+    for (uint s=0; s<4 && channel+s*128 < p.dv; ++s) {
+        dst[p.off[7]/4 + outrow*p.dv + channel+s*128] = p.splits == 1 && denom > 0 ? acc[s]/denom : acc[s];
+    }
+    if (p.splits > 1 && channel == 0) {
+        uint lm = gl_NumWorkGroups.z*p.nh*p.dv*p.splits + 2*p.nh*(split+p.splits*row) + head;
+        dst[lm] = denom;
+        dst[lm+p.nh] = denom > 0 ? maximum : -3.402823466e+38;
+    }
+}

@@ -1,0 +1,91 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer K { f16vec4 k[]; };
+layout(binding = 2) readonly buffer V { f16vec4 v[]; };
+#include "flash_attn_qsa_common.glsl"
+
+layout(constant_id = 0) const uint HEADS = 1;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint split = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y * HEADS;
+    uint row = gl_WorkGroupID.z;
+    uint stream = row / p.nq;
+    uint kv_head = head / (p.nh / p.nkh);
+    uint qb = (p.off[0] + stream*p.qb + (row%p.nq)*p.qs + head*p.qh)/16;
+    uint kb = (p.off[1] + stream*p.kb + kv_head*p.kh)/8;
+    uint vb = (p.off[2] + stream*p.vb + kv_head*p.vh)/8;
+    uint width = p.dk/4;
+    vec4 q0[HEADS], q1[HEADS], a0[HEADS], a1[HEADS];
+    float maximum[HEADS], denom[HEADS];
+    for (uint h = 0; h < HEADS; ++h) {
+        uint base = qb + h*(p.qh/16) + lane;
+        q0[h] = lane < width ? q[base] : vec4(0);
+        q1[h] = lane+32 < width ? q[base+32] : vec4(0);
+        a0[h] = vec4(0);
+        a1[h] = vec4(0);
+        maximum[h] = -3.402823466e+38;
+        denom[h] = 0;
+    }
+    uint count = p.np*p.ratio + p.ratio-1;
+    // All lanes process the same selected token. Each lane owns four or eight channels.
+    const uint tile = 4;
+    uint nt = (count+tile-1)/tile;
+    uint begin = (split*nt/p.splits)*tile;
+    uint end = min(count, ((split+1)*nt/p.splits)*tile);
+    for (uint start = begin; start < end; start += tile) {
+        float logits[tile][HEADS], next[HEADS];
+        int slots[tile];
+        for (uint h = 0; h < HEADS; ++h) next[h] = maximum[h];
+        for (uint j = 0; j < tile; ++j) {
+            int slot = selected_slot(row, start+j);
+            slots[j] = slot;
+            uint offset = kb + uint(slot)*(p.ks/8) + lane;
+            vec4 k0 = uint(slot) < p.nk && lane < width ? vec4(k[offset]) : vec4(0);
+            vec4 k1 = uint(slot) < p.nk && lane+32 < width ? vec4(k[offset+32]) : vec4(0);
+            for (uint h = 0; h < HEADS; ++h) {
+                float x = subgroupAdd(dot(q0[h], k0) + dot(q1[h], k1))*p.scale;
+                logits[j][h] = x;
+                if (uint(slot) < p.nk) next[h] = max(next[h], x);
+            }
+        }
+        for (uint h = 0; h < HEADS; ++h) {
+            float rescale = exp(maximum[h]-next[h]);
+            denom[h] *= rescale;
+            a0[h] *= rescale;
+            a1[h] *= rescale;
+            maximum[h] = next[h];
+        }
+        for (uint j = 0; j < tile; ++j) {
+            if (uint(slots[j]) >= p.nk) continue;
+            uint offset = vb + uint(slots[j])*(p.vs/8) + lane;
+            vec4 v0 = lane < width ? vec4(v[offset]) : vec4(0);
+            vec4 v1 = lane+32 < width ? vec4(v[offset+32]) : vec4(0);
+            for (uint h = 0; h < HEADS; ++h) {
+                float w = exp(logits[j][h]-next[h]);
+                denom[h] += w;
+                a0[h] += w*v0;
+                a1[h] += w*v1;
+            }
+        }
+    }
+    for (uint h = 0; h < HEADS; ++h) {
+        uint outrow = head + h + p.nh*(split+p.splits*row);
+        uint base = p.off[7]/4 + outrow*p.dv + lane*4;
+        float norm = p.splits == 1 && denom[h] > 0 ? 1/denom[h] : 1;
+        for (uint i = 0; i < 4; ++i) {
+            if (lane < width) dst[base+i] = a0[h][i]*norm;
+            if (lane+32 < width) dst[base+128+i] = a1[h][i]*norm;
+        }
+        if (p.splits > 1 && lane == 0) {
+            uint lm = gl_NumWorkGroups.z*p.nh*p.dv*p.splits + 2*p.nh*(split+p.splits*row) + head+h;
+            dst[lm] = denom[h];
+            dst[lm+p.nh] = maximum[h];
+        }
+    }
+}

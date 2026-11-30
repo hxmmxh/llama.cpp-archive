@@ -516,6 +516,14 @@ struct vk_op_soft_max_push_constants {
     uint32_t has_sinks;
 };
 
+struct vk_op_flash_attn_qsa_push_constants {
+    uint32_t off[8];
+    uint32_t qs, qh, qb, ks, kh, kb, vs, vh, vb, vd;
+    uint32_t np, nb, ratio, nq, nh, nkh, dk, dv, nk, kt, vt, splits, kd;
+    float scale;
+};
+static_assert(sizeof(vk_op_flash_attn_qsa_push_constants) == 128);
+
 struct vk_op_flash_attn_ext_tail_push_constants {
     uint32_t offset[11];
     uint32_t qs, qh, ks, kh, vs, vh, kts, kth, vts, vth;
